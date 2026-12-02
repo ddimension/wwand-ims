@@ -57,6 +57,13 @@ eq(byname['firewall.ims_sip'].opts.dest_port, '5062 5064 5072 5074', 'setup: SIP
 eq(byname['firewall.ims_rtp'].opts.dest_port, '40000-40199', 'setup: the relay\'s RTP range');
 eq(byname['wwand_ims.ue'].opts.backend, 'ue', 'setup: sipd\'s line is the UE');
 
+// --apn: a modem whose carrier config names no IMS profile for the card (an
+// FM350-GL with a Plus PL eSIM, 2026-12-02): the given APN, no profile index
+let ga = T.setup_sections({ modem: 'wwmodem0', profile: { index: null, apn: 'ims', pdp_type: 'ipv4v6' } });
+let ga_net = filter(ga, (w) => w.config == 'network' && w.name == 'wwims')[0];
+eq([ ga_net.opts.apn, ga_net.opts.pdp_type, ga_net.opts.profile ], [ 'ims', 'ipv4v6', null ],
+	'setup --apn: the IMS PDN on the given APN, without a modem profile index');
+
 eq(T.section_plan(byname['network.wwims'], null).action, 'create', 'section_plan: missing -> create');
 eq(T.section_plan(byname['network.wwims'], { ...net, '.type': 'interface' }).action, 'ok', 'section_plan: equal -> ok');
 let d = T.section_plan(byname['network.wwims'], { ...net, pdp_type: 'ipv6' });

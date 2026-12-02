@@ -9,9 +9,11 @@
 //   wwandctl ims [modem] fix [--no-reset] [--keep-modem-ims]
 //                                         the modem settings (Quectel)
 //   wwandctl ims [modem] setup [--apply] [--force] [--iface wwims] [--table 30]
+//                              [--apn APN [--pdp ipv4v6]]
 //                                         the IMS PDN, its VRF, the firewall zone and
 //                                         sipd's line, from the modem's carrier config
-//                                         (also as `wwand-ims-setup`)
+//                                         — or from --apn where that config has no
+//                                         IMS profile (also as `wwand-ims-setup`)
 //   wwandctl ims [modem] mbn [list]       the carrier configs (MBNs) the modem holds
 //   wwandctl ims [modem] mbn patch [--base FILE] [--fgi 3,7] [--item PATH=HEX]...
 //                                  [--out FILE] [--upload [--replace]]
@@ -706,12 +708,29 @@ function cmd_setup(ctx, modem, m, opts)
 	// the relay range the firewall must open: sipd's rtp_base / rtp_span
 	let rb = RES.rtp_base, rs = RES.rtp_span;
 
-	if (!s.ims)
-		die(sprintf('no IMS profile in the modem\'s carrier config (profiles via %s: %J)', s.profiles.via,
-			map(s.profiles.list, (p) => sprintf('%d %s', p.index, p.apn))));
+	// --apn: the IMS APN given, for a modem whose carrier config names none
+	// for this card — a Fibocom FM350-GL with a Plus PL eSIM profile listed
+	// two profiles without any APN (2026-12-02), and a data module without
+	// an MBN for the operator has none at all. Given, it wins over the
+	// modem's; the interface then carries no modem profile index.
+	if (opts.pdp != null && opts.apn == null)
+		die('--pdp goes with --apn: it is the IP type of the APN given there');
+	if (opts.pdp != null && pdp_option(opts.pdp) == null)
+		die(sprintf('--pdp %s: ipv4, ipv6 or ipv4v6', opts.pdp));
+	if (opts.apn != null)
+		s.ims = { index: null, apn: opts.apn, pdp_type: opts.pdp ?? 'ipv4v6' };
 
-	printf('carrier config %s: IMS profile %d, APN "%s", %s (via %s)\n', s.mbn?.name ?? s.mbn?.id ?? '?',
-		s.ims.index, s.ims.apn, pdp_option(s.ims.pdp_type) ?? sprintf('%J', s.ims.pdp_type), s.profiles.via);
+	if (!s.ims)
+		die(sprintf('no IMS profile in the modem\'s carrier config (profiles via %s: %J)\n' +
+			'pass the IMS APN: --apn <apn> (the well-known one is "ims"; an IoT operator may name its own)',
+			s.profiles.via, map(s.profiles.list, (p) => sprintf('%s %s', p.index ?? '-', p.apn ?? ''))));
+
+	if (opts.apn != null)
+		printf('IMS APN "%s", %s (--apn; the modem\'s profiles are not used)\n', s.ims.apn,
+			pdp_option(s.ims.pdp_type) ?? sprintf('%J', s.ims.pdp_type));
+	else
+		printf('carrier config %s: IMS profile %d, APN "%s", %s (via %s)\n', s.mbn?.name ?? s.mbn?.id ?? '?',
+			s.ims.index, s.ims.apn, pdp_option(s.ims.pdp_type) ?? sprintf('%J', s.ims.pdp_type), s.profiles.via);
 
 	// VoWiFi: its sections too once wwand-ims-vowifi is installed or the
 	// ims_modem asks for it, so a later run adds them to a working setup
@@ -945,6 +964,8 @@ function cmd_ims(ctx, args)
 		case '--keep-modem-ims': opts.keep_modem_ims = true; break;
 		case '--iface': opts.iface = rest[++i]; break;
 		case '--table': opts.table = +rest[++i]; break;
+		case '--apn': opts.apn = rest[++i]; break;
+		case '--pdp': opts.pdp = rest[++i]; break;
 		case '--confdir': opts.confdir = rest[++i]; break;
 		default: die(sprintf('unknown option %s', rest[i]));
 		}
