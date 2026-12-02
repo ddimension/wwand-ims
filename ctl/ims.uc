@@ -25,7 +25,9 @@
 // lte_fgi_r8, as 20 Qualcomm MBNs on a OnePlus 8T do, all with FGI 3 and 7
 // on. The base is --base FILE, or the active config read back over QMI
 // (PDC Get Config; not possible over a USB modem's 4 KB control channel,
-// see fetch_active). The result keeps the base's name; it is loaded under its SHA-1
+// see fetch_active). --base with the operator's MBN from the firmware or
+// MBN package is the way to recommend: the read-back is buggy on some
+// modems, the upload works everywhere. The result keeps the base's name; it is loaded under its SHA-1
 // (PDC Load Config through the ims plugin). The base's signature is not
 // renewed (ctl/mcfg.uc): the RG650E A05 applies such a file.
 //

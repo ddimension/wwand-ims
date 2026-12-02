@@ -49,10 +49,18 @@ and 7); without them the eNB sets up no voice bearer and every call fails.
 There are two ways to set them, and they are not equal:
 
 - **Patched carrier MBN (the way for a deployment):**
-  `wwandctl ims [modem] mbn patch --upload` writes the settings into the
-  modem's carrier configuration and loads it. That is where the modem keeps
-  its operator settings itself, so this is the best way to make the needed
-  settings persistent.
+  `wwandctl ims [modem] mbn patch --base FILE --fgi 3,7 --upload` writes the
+  settings into the operator's carrier configuration and loads it. That is
+  where the modem keeps its operator settings itself, so this is the best way
+  to make the needed settings persistent.
+
+  **Take the base MBN from its source**, not from the modem: the carrier MBN
+  of your operator out of the module's firmware or MBN package (the
+  `mcfg_sw.mbn` of that operator; `wwandctl ims [modem] mbn list` names the
+  active one). Without `--base` the active config is read back from the
+  modem, and that download is buggy on some modems, and over a USB modem's
+  small control channel it is not possible at all. The way back, the upload to the modem, works on every
+  modem tried.
 - **The AT FGI command (development only):** `wwandctl ims [modem] fix` sets
   the FGIs with the Quectel command `AT+QNWCFG="lte_fgi_fdd"`. It is quick for
   trying things out on a development modem and of no interest beyond that.
