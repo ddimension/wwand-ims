@@ -14,6 +14,7 @@ let CRLF = (lines) => join('\r\n', lines);
 // ---- the fake environment ---------------------------------------------------
 
 let sent, ims_calls, ims_answer, media, timers, clock, rnd;
+let logs = [];
 
 let reset = () => {
 	sent = []; ims_calls = []; ims_answer = { dial: { id: 1 } }; media = []; timers = []; clock = 1000; rnd = 0;
@@ -38,7 +39,7 @@ let env = {
 	},
 	now: () => clock,
 	random: () => sprintf('%016x', ++rnd),
-	log: () => null,
+	log: (lvl, msg) => push(logs, [ lvl, msg ]),
 };
 
 let last = () => sent[length(sent) - 1]?.msg;
@@ -90,6 +91,22 @@ core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 's
 eq(last().status, 200, 'register: 200 OK with the right password');
 eq(S.get(last(), 'contact'), '<sip:100@192.168.1.50:5062>;expires=600', 'register: binding echoed');
 eq(ap(core.bindings()['100'].addr), PHONE, 'register: binding stored with the source address');
+let reg_logs = (lvl) => length(filter(logs, (l) => l[0] == lvl && index(l[1], 'registered at') >= 0));
+eq(reg_logs('info'), 1, 'register: a new binding is said at info');
+
+// a refresh of the live binding is not news (an ATA renews every 30 s,
+// ddimension/wwand-ims#1)
+logs = [];
+clock += 30;
+core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 4), PHONE);
+eq(last().status, 200, 'register: a refresh is accepted');
+eq([ reg_logs('info'), reg_logs('debug') ], [ 0, 1 ], 'register: ...and logged at debug only');
+
+// one that comes back after its binding ran out is news again
+logs = [];
+clock += 700;
+core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 5), PHONE);
+eq(reg_logs('info'), 1, 'register: a binding renewed after it expired is said at info');
 
 // ---- outgoing call: ringing, answer, ACK, BYE ----------------------------------------
 

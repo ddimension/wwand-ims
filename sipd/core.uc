@@ -105,9 +105,20 @@ function create(env)
 		}
 
 		exp = min(max(exp, 60), 3600);
-		bindings[user] = { contact: S.uri_of(contact), addr: source(from), expires: env.now() + exp };
+
+		// A RENEWAL IS NOT NEWS. A phone refreshes its binding long before it
+		// runs out — an Obihai ATA every 30 s — and an info line per refresh
+		// buried everything else in logread (ddimension/wwand-ims#1). Said
+		// once when a binding appears, moves (another contact or source) or
+		// comes back after it had expired; a refresh of a live one is debug.
+		let old = bindings[user];
+		let addr = source(from);
+		let fresh = !old || old.expires <= env.now() || old.contact != S.uri_of(contact) ||
+			old.addr?.address != addr?.address || old.addr?.port != addr?.port;
+
+		bindings[user] = { contact: S.uri_of(contact), addr: addr, expires: env.now() + exp };
 		env.bindings_changed?.(bindings);
-		log('info', sprintf('sipd: %s registered at %s:%d', user, from.address, from.port));
+		log(fresh ? 'info' : 'debug', sprintf('sipd: %s registered at %s:%d', user, from.address, from.port));
 		send(S.response(req, 200, 'OK', { to_tag: tag(), headers: [
 			[ 'Contact', sprintf('<%s>;expires=%d', S.uri_of(contact), exp) ] ] }), source(from));
 	};
