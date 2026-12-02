@@ -7,7 +7,8 @@
 //         IMS PDN wwand carries (option ims_iface, option vrf), the SDP and
 //         the RTP are relayed 1:1 (sipd/relay.uc), AMR-WB/AMR end to end;
 //   'qmi' the modem's IMS through the wwand ims plugin (its ops over ubus,
-//         its wwand.ims.call events), the default.
+//         its wwand.ims.call events) — DISABLED for now: it carries no audio
+//         (sipd_lines.backend), so a configured 'qmi' runs as 'ue'.
 // Reads /etc/config/wwand_ims (sip_gateway, extension, ims_modem).
 //
 //   ucode -L /usr/share/wwand-ims /usr/share/wwand-ims/sipd.uc
@@ -147,7 +148,11 @@ let trace = trace_fd ? (dir, peer, text) => {
 	trace_fd.flush();
 } : null;
 let codecs = filter(gw.codec ?? [ 'pcma', 'pcmu' ], (c) => c in { pcma: 1, pcmu: 1, g722: 1 });
-let backend = im?.backend ?? 'qmi';
+let backend_pick = LINES.backend(im?.backend);
+let backend = backend_pick.backend;
+if (backend_pick.refused)
+	log('warn', sprintf('sipd: backend %s is disabled — the modem\'s own audio bridges are mostly broken; running backend ue (the router is the IMS UE)',
+		backend_pick.refused));
 
 // ---- transport ----------------------------------------------------------------------
 

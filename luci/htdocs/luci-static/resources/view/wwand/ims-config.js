@@ -119,8 +119,8 @@ return view.extend({
 		o.placeholder = 'wwand-ims';
 		o.rmempty = true;
 
-		o = s.option(form.MultiValue, 'codec', _('Codecs (backend qmi)'),
-			_('What sipd answers the phone with when the modem carries the call. With the router\'s own UE the phone must offer AMR-WB or AMR, which are relayed as they are.'));
+		o = s.option(form.MultiValue, 'codec', _('Codecs (modem IMS, disabled)'),
+			_('Only for the modem\'s own IMS, which is disabled for now. With the router\'s own UE the phone must offer AMR-WB or AMR, which are relayed as they are.'));
 		o.value('g722', 'G.722');
 		o.value('pcma', 'G.711 A-law');
 		o.value('pcmu', 'G.711 µ-law');
@@ -176,11 +176,21 @@ return view.extend({
 			_('VoWiFi only, with the SIM in a card reader instead of a modem: a reader of wwand-rsim\'s rsim-card, for example pcsc:0, or ssh:root@host:wwand:wwmodem0 for the card of a modem on another router. Needs backend Router IMS UE; no IMS PDN, no SMS.'));
 		o.placeholder = 'pcsc:0';
 
+		// one value for now: the modem's own IMS ('qmi') carries no audio
+		// (sipd_lines.backend, ddimension/wwand-ims#2), and sipd runs a
+		// configured 'qmi' as 'ue'
 		o = s.option(form.ListValue, 'backend', _('Backend'),
-			_('Router IMS UE: the router registers itself, with the modem\'s SIM; it needs the IMS PDN as its own interface in a VRF. Modem IMS: the modem\'s own VoLTE, driven over QMI.'));
+			_('Router IMS UE: the router registers itself, with the modem\'s SIM; it needs the IMS PDN as its own interface in a VRF. The modem\'s own IMS (QMI) is disabled for now: the modems\' audio bridges are mostly broken.'));
 		o.value('ue', _('Router IMS UE'));
-		o.value('qmi', _('Modem IMS (QMI)'));
-		o.default = 'qmi';
+		o.default = 'ue';
+		// a section still saying 'qmi' runs as 'ue': shown as such, or the
+		// UE-only fields below (depends on backend ue) stay hidden for the
+		// backend that actually runs. The stored 'qmi' may stay: sipd
+		// runs it as 'ue' all the same (sipd_lines.backend)
+		o.cfgvalue = function(sid) {
+			var v = uci.get('wwand_ims', sid, 'backend');
+			return (v == null || v == '' || v == 'qmi') ? 'ue' : v;
+		};
 
 		o = s.option(form.ListValue, 'access', _('IMS access'),
 			_('IMS PDN: over the modem\'s IMS connection. VoWiFi: through an IKEv2 tunnel to the operator\'s ePDG over the router\'s internet connection (package wwand-ims-vowifi). Both: the first one, the other while it does not work (back after a minute of working again); a running call ends at the switch.'));

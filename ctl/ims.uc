@@ -189,8 +189,12 @@ function setup_sections(o)
 		  opts: { name: 'IMS-RTP', src: vrf, proto: 'udp', dest_port: rtp, target: 'ACCEPT' } },
 		{ config: 'firewall', name: vrf + '_icmp', type: 'rule',
 		  opts: { name: 'IMS-ICMP', src: vrf, proto: 'icmp ipv6-icmp', target: 'ACCEPT' } },
+		// backend 'qmi' is obsolete, not a choice to keep: it is disabled
+		// (sipd_lines.backend, no audio bridge from the modem, wwand-ims#2),
+		// so setup replaces it without --force
 		{ config: 'wwand_ims', name: o.line ?? 'ue', type: 'ims_modem',
-		  opts: { modem: o.modem, backend: 'ue', ims_iface: ifc, vrf: vrf } },
+		  opts: { modem: o.modem, backend: 'ue', ims_iface: ifc, vrf: vrf },
+		  obsolete: { backend: [ 'qmi' ] } },
 	];
 }
 
@@ -203,13 +207,17 @@ function setup_sections(o)
 function section_plan(want, have)
 {
 	if (have == null)
-		return { action: 'create', diff: [], missing: [] };
-	let diff = [], missing = [];
+		return { action: 'create', diff: [], missing: [], replaced: [] };
+	let diff = [], missing = [], replaced = [];
 	for (let k, v in want.opts) {
 		// an option not set there yet is added, one set otherwise is the
-		// user's (kept, --force sets ours)
+		// user's (kept, --force sets ours) — unless its value is one this
+		// package no longer supports (want.obsolete): that is replaced like
+		// a missing one
 		if (have[k] == null)
 			push(missing, [ k, v ]);
+		else if (have[k] != v && index(want.obsolete?.[k] ?? [], have[k]) >= 0)
+			push(replaced, [ k, have[k], v ]);
 		else if (have[k] != v)
 			push(diff, [ k, have[k], v ]);
 	}
@@ -220,8 +228,8 @@ function section_plan(want, have)
 			if (index(h, x) < 0)
 				push(missing, [ k, x ]);
 	}
-	let action = length(diff) ? 'differs' : (length(missing) ? 'add' : 'ok');
-	return { action: action, diff: diff, missing: missing };
+	let action = length(diff) ? 'differs' : ((length(missing) || length(replaced)) ? 'add' : 'ok');
+	return { action: action, diff: diff, missing: missing, replaced: replaced };
 }
 
 const L3MDEV_HOTPLUG = '/etc/hotplug.d/iface/25-wwand-ims-l3mdev';
@@ -750,14 +758,19 @@ function cmd_setup(ctx, modem, m, opts)
 			say = 'differs: ' + join(', ', map(pl.diff, (d) => sprintf('%s %J -> %J', d[0], d[1], d[2]))) +
 				(opts.force ? ' (--force)' : ' (kept; --force sets it)');
 		else if (pl.action == 'add')
-			say = 'add ' + join(', ', map(pl.missing, (x) => sprintf('%s %s', x[0], x[1])));
+			say = join(', ', [
+				...(length(pl.missing) ? [ 'add ' + join(', ', map(pl.missing, (x) => sprintf('%s %s', x[0], x[1]))) ] : []),
+				...map(pl.replaced, (r) => sprintf('%s %J -> %J (no longer supported)', r[0], r[1], r[2])) ]);
+		if (pl.action == 'differs' && length(pl.replaced))
+			say += ', ' + join(', ', map(pl.replaced, (r) => sprintf('%s %J -> %J (no longer supported)', r[0], r[1], r[2])));
 		printf('  %-10s %-14s %s\n', w.config, w.name, say);
 		// missing list entries are added always (additive, nothing changes);
 		// an option set otherwise only with --force
+		let repl = map(pl.replaced, (r) => r[0]);
 		if (pl.action == 'create' || pl.action == 'add' || (pl.action == 'differs' && opts.force))
-			push(todo, { ...w, only_lists: (pl.action == 'add' || (pl.action == 'differs' && !opts.force)) });
-		else if (pl.action == 'differs' && length(pl.missing))
-			push(todo, { ...w, only_lists: true });
+			push(todo, { ...w, replace: repl, only_lists: (pl.action == 'add' || (pl.action == 'differs' && !opts.force)) });
+		else if (pl.action == 'differs' && (length(pl.missing) || length(repl)))
+			push(todo, { ...w, replace: repl, only_lists: true });
 	}
 	let hook = opts.confdir != null || fs.stat(L3MDEV_HOTPLUG) != null;
 	printf('  %-25s %s\n', 'l3mdev hotplug', hook ? 'ok' : 'create');
@@ -774,10 +787,12 @@ function cmd_setup(ctx, modem, m, opts)
 		let have = cur.get_all(w.config, w.name);
 		if (!have && !cur.set(w.config, w.name, w.type))
 			push(failed, sprintf('%s.%s', w.config, w.name));
-		// only_lists: what is missing only — options not set there yet, and
-		// list entries; the user's own values stay
+		// only_lists: what is missing only — options not set there yet, an
+		// obsolete value (w.replace), and list entries; the user's own
+		// values stay
 		for (let k, v in w.opts)
-			if ((!w.only_lists || have?.[k] == null) && !cur.set(w.config, w.name, k, v))
+			if ((!w.only_lists || have?.[k] == null || index(w.replace ?? [], k) >= 0) &&
+			    !cur.set(w.config, w.name, k, v))
 				push(failed, sprintf('%s.%s.%s', w.config, w.name, k));
 		// lists: what is there stays, the missing entries are added
 		for (let k, v in w.lists ?? {}) {

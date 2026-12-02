@@ -67,6 +67,16 @@ eq(byname['firewall.ims'].lists, { device: [ 'ims' ] }, 'setup: the zone holds t
 d = T.section_plan(byname['firewall.ims'], { name: 'ims', input: 'REJECT', output: 'ACCEPT', forward: 'REJECT', network: 'wwims' });
 eq([ d.action, d.missing ], [ 'add', [ [ 'device', 'ims' ] ] ], 'section_plan: only a list entry missing -> add');
 
+// backend 'qmi' is obsolete (disabled, wwand-ims#2): replaced without
+// --force, like a missing option; another value stays the user's
+let ue_want = byname['wwand_ims.ue'];
+let ue_have = { ...ue_want.opts, '.type': 'ims_modem', backend: 'qmi' };
+d = T.section_plan(ue_want, ue_have);
+eq([ d.action, d.diff, d.replaced ], [ 'add', [], [ [ 'backend', 'qmi', 'ue' ] ] ],
+	'section_plan: an obsolete backend qmi is replaced, not kept as the user\'s');
+d = T.section_plan(ue_want, { ...ue_have, backend: 'ue', vrf: 'other' });
+eq([ d.action, d.replaced ], [ 'differs', [] ], 'section_plan: ...a value the user chose still differs');
+
 // VoWiFi: no network sections of its own (sipd creates the tunnel's
 // interfaces at run time, the XFRM one in the zone), the zone as without it
 let vw = T.setup_sections({ modem: 'wwmodem0', profile: cg[1],

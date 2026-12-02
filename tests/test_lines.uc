@@ -14,6 +14,11 @@ eq(L.for_modem(S, 'wwmodem1').name, 'ue2', 'for_modem: the section of that modem
 eq(L.for_modem([ { '.name': 'ue' } ], 'wwmodem3').name, 'ue', 'for_modem: a section without a modem (one line of before)');
 eq(L.for_modem(S, 'wwmodem7'), null, 'for_modem: none');
 
+// backend: 'ue' only for now — 'qmi' carries no audio (wwand-ims#2)
+eq(L.backend(null), { backend: 'ue', refused: null }, 'backend: unset is ue');
+eq(L.backend('ue'), { backend: 'ue', refused: null }, 'backend: ue');
+eq(L.backend('qmi'), { backend: 'ue', refused: 'qmi' }, 'backend: qmi is disabled, runs as ue and says so');
+
 // the first line keeps the names of a single line
 let r0 = L.resources(S[0], 0, { port: '5060' });
 eq([ r0.ims_iface, r0.vrf, r0.zone, r0.table, r0.vowifi_dev, r0.vowifi_iface, r0.vowifi_table, r0.vowifi_if_id,

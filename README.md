@@ -27,7 +27,11 @@ modem's store; a LuCI app (`luci-app-wwand-ims`).
 The alternative **modem-IMS backend** (`plugins/ims.uc`, backend `qmi`) drives
 the module's own IMS over QMI; it is why the plugin exists, but on the RG650E
 the module refuses every outgoing call internally — hence the router-UE
-direction. Details: `docs/design.md`. (The per-device research notes are kept outside the published repository.)
+direction. **It is disabled for now:** the call's audio would have to come
+out of the modem (PCM pins, USB audio, a tty), those bridges are mostly
+broken or absent on 5G modules, and sipd has no bridge from them to the
+phone's RTP — a call rang and stayed silent (ddimension/wwand-ims#2). sipd
+runs a configured `qmi` as `ue` and logs that. Details: `docs/design.md`. (The per-device research notes are kept outside the published repository.)
 
 ## The idea in one paragraph
 
@@ -62,7 +66,7 @@ There are two ways to set them, and they are not equal:
 | `ue/reg.uc`, `ue/call.uc`, `ue/regevent.uc` | ucode | the UE's registration, one call, and its reg-event subscription (the network ending the registration is noticed) |
 | `plugins/ims.uc` | ucode, inside the wwand daemon | the modem-IMS backend: IMS state and call control over QMI |
 | `ctl/ims.uc` | ucode (wwandctl) | `wwandctl ims check\|fix\|setup\|mbn\|call` — prepares the modem and the router |
-| `sipd/` | ucode | SIP registrar + B2BUA; backend `ue` is the router's own IMS UE (operator profile by SIM, P-CSCF failover, RTP relay with a media watchdog, forwarding info to the LAN), backend `qmi` bridges to the plugin |
+| `sipd/` | ucode | SIP registrar + B2BUA; backend `ue` is the router's own IMS UE (operator profile by SIM, P-CSCF failover, RTP relay with a media watchdog, forwarding info to the LAN); backend `qmi`, the bridge to the plugin, is disabled for now (runs as `ue`) |
 | `ue/smsip.uc` | ucode | SMS over IP (TS 24.341), stored in the modem through wwand |
 | `vowifi/` | ucode | package `wwand-ims-vowifi`: the ePDG tunnel (strongSwan over vici, EAP-AKA on the USIM), kept up; netifd configures its interface |
 | `luci/` | JavaScript | package `luci-app-wwand-ims`: status, call list, settings, operator profiles |

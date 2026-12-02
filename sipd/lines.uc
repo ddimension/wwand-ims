@@ -118,6 +118,20 @@ export function effective(im, sim)
 	return out;
 }
 
+// the backend a line runs, from ims_modem option backend: always 'ue' for
+// now. The other one, 'qmi' (the modem's own IMS through the ims plugin),
+// carries no audio: the modem's voice comes out of a PCM, UAC or tty path
+// that most 5G modules and boards do not have or do not drive, and the
+// bridge from it to the phone's RTP (mediad) does not exist — so a call
+// rang, was answered, and dropped after the phone's media timeout
+// (ddimension/wwand-ims#2). Returns { backend, refused } — `refused` names
+// a configured backend that was not taken, for the log.
+export function backend(configured)
+{
+	let want = (configured == null || configured == '') ? 'ue' : sprintf('%s', configured);
+	return (want == 'ue') ? { backend: 'ue', refused: null } : { backend: 'ue', refused: want };
+}
+
 // the ways into the IMS of a line, in order of preference, from option
 // access: 'pdn', 'vowifi', 'vowifi pdn' / 'pdn vowifi' (a list too), 'auto'
 // (= 'vowifi pdn'); a card without a modem has VoWiFi only
