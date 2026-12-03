@@ -148,6 +148,13 @@ let trace = trace_fd ? (dir, peer, text) => {
 	trace_fd.flush();
 } : null;
 let codecs = filter(gw.codec ?? [ 'pcma', 'pcmu' ], (c) => c in { pcma: 1, pcmu: 1, g722: 1 });
+// backend ue: what the phone or PBX takes, in its preference order. The UE
+// answers an incoming call before the phone is asked (preconditions), so
+// EVS is only answered when it is declared here (Asterisk with an EVS
+// codec module); an outgoing call offers what the phone offers anyway
+let ue_codecs = filter(map(gw.ue_codec ?? [ 'amr-wb', 'amr' ], lc), (c) => CALL.UE_CODECS[c] != null);
+if (!length(ue_codecs))
+	ue_codecs = [ 'amr-wb', 'amr' ];
 let backend_pick = LINES.backend(im?.backend);
 let backend = backend_pick.backend;
 if (backend_pick.refused)
@@ -428,7 +435,7 @@ if (backend == 'ue') {
 		// interface's own option apn
 		apn: im.ims_apn ?? cur.get('network', RES.ims_iface, 'apn'),
 		mnc_len: im.mnc_len ? +im.mnc_len : null,
-		pcscf: im.pcscf, relay: relay, log: log, trace: trace,
+		pcscf: im.pcscf, relay: relay, log: log, trace: trace, codecs: ue_codecs,
 		access: (vowifi || CARD) ? (() => vowifi?.access()) : null, ways: ways,
 		// a card without a modem: the identity read from it, the AKA on it;
 		// the IMEI is not there — +sip.instance a UUID URN of the line's own
@@ -438,6 +445,10 @@ if (backend == 'ue') {
 		// the modem's own store (option sms_storage, ME or SM), as if the
 		// modem had received it, and managed there like any SMS
 		smsip: !CARD && (im.smsip == '1' || im.smsip == 'on' || im.smsip == 'true'),
+		// ViLTE (GSMA IR.94): register with ;video and relay video calls
+		// (H.264/H.265, 1:1 like the audio); off by default, as a network
+		// that sees ;video may offer video to a phone that has none
+		video: im.video == '1' || im.video == 'on' || im.video == 'true',
 		encode_submit: sms_pdu.encode_submit,
 		deliver: (pdu, cb) => {
 			let r = bus.call('wwand', 'modem_sms_deliver', { modem: modem, storage: (im.sms_storage == 'SM') ? 'SM' : 'ME',
@@ -483,7 +494,7 @@ core = CORE.create({
 			fs.rename(BINDINGS + '.new', BINDINGS);
 		}
 	},
-	sdp: { relay: CALL.sdp_relay, media: CALL.sdp_media },
+	sdp: { relay: CALL.sdp_relay, media: CALL.sdp_media, dir: CALL.sdp_dir, tel: CALL.tel_uri, has_video: CALL.sdp_has_video },
 	timer: (ms, fn) => {
 		let t = uloop.timer(ms, fn);
 		return { cancel: () => t.cancel() };
@@ -514,6 +525,8 @@ let ubus_methods = {
 			vowifi: vowifi ? vowifi.status() : null,
 			extensions: core.extensions(),
 			call: core.current(),
+			// every running call (two over the UE line: one held or waiting)
+			calls: core.calls(),
 		}),
 	},
 	calls: {

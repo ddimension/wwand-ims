@@ -524,6 +524,83 @@ authenc combinations returns EINVAL (`mtk_aead_setkey` /
 our images and offer it upstream; then the fallback only covers images
 without it.
 
+### 5.13 Calls beyond a plain call (2026-12-03, host tests, not measured yet)
+
+What the LAN phone does in a call reaches the network, and back. Each item
+is in `ue/call.uc` (the IMS leg), `sipd/core.uc` (between the legs) and
+`sipd/relay.uc` (the media); host tests in `test_call`, `test_sipd_line`,
+`test_relay`. None of it is measured on a network yet.
+
+- **Offers inside a call pass through, both ways.** A re-INVITE or UPDATE
+  with SDP goes to the other leg as an offer, and that leg's answer comes
+  back (`sdp_relay`, payload types and the direction kept). sipd used to
+  answer the phone's re-INVITE with 486 (it took it for a second call) and
+  the network's with its own AMR answer: a hold from the phone failed, and
+  a codec change from the network (after a transfer, a new media gateway)
+  could pick a codec the phone never agreed to. Toward the phone it is
+  always a re-INVITE: UPDATE is optional for a phone (RFC 3311). A refresh
+  without SDP stays on its leg. One offer at a time per call, 491 for the
+  other (RFC 3261 14.1).
+- **Hold.** The direction crosses with the SDP (`sdp_dir`; `c=0.0.0.0`
+  counts as sendonly, RFC 3264 8.4). While either side is not sendrecv the
+  relay counts no silence (a held phone often sends nothing, and the 30 s
+  watchdog ended the call) and puts NO_DATA frames into the LAN side's
+  gaps, as before the phone first sends: without uplink RTP the network
+  drops the media after ~13 s (research notes, 2026-11-14).
+- **Two calls at once** over the UE line: a second incoming call goes to the
+  phone (call waiting is the phone's to signal; it holds the first with a
+  re-INVITE), and the phone may place a second one (a consultation before
+  a transfer). A third gets 486: sipd mixes no media, so a conference would
+  be the network's (TS 24.605), not done.
+- **Transfer (ECT, TS 24.629).** The phone's REFER goes into the IMS dialog
+  of the call; the network's ECT service transfers. Blind: the target as a
+  tel URI (E.164, as for dialling). Consultative (RFC 5589): `Replaces`
+  names the phone's other call to sipd, so sipd names that call's IMS
+  dialog instead (RFC 3891: to-tag the remote party's, from-tag ours). The
+  network's NOTIFYs (sipfrag) go back to the phone. Open: which operators
+  run ECT; the Vodafone IoT profile says it does not.
+- **DTMF.** IMS carries it as RFC 4733 events only (TS 26.114 6.2.3); a
+  phone that sends RFC 4733 is relayed 1:1. A phone set to SIP INFO
+  (`application/dtmf-relay` or `application/dtmf`) gets its digit put into
+  its own RTP stream by the relay, on the telephone-event the IMS side
+  negotiated: same SSRC, the sequence numbers of what follows shifted by
+  the event's packets, the phone's audio of that time dropped (RFC 4733
+  2.5.1.2). A second SSRC or a jump in the numbers would look like loss or
+  a new source to the far end.
+- **EVS.** Passed through like AMR (no transcoding: the codec is patented
+  and too heavy for a router). An outgoing call offers what the phone
+  offers. An incoming one is answered by the UE before the phone is asked
+  (preconditions), so EVS is only answered when `sip_gateway list ue_codec`
+  says the LAN side takes it (Asterisk with an EVS module). The relay's
+  NO_DATA for EVS is one header-full ToC byte, 0x0f (TS 26.445 A.2.2; not
+  read in the spec itself, the clause was not reachable: Wireshark
+  `packet-evs.c` master, 2026-12-03 — NO_DATA is index 15 in the EVS
+  primary table, and a 1-byte payload is no compact-format size). Vodafone
+  DE offers EVS first, then AMR-WB, G.722, AMR, PCMA (incoming call on the
+  RG650E, 2026-11-14, `call-20261114/mt16.log`).
+- **G.722 and G.711** pass through too: no IMS mobile codecs (IR.92 asks
+  only AMR/AMR-WB), but that offer shows the network's media gateway takes
+  them, which spares a G.711 phone a transcoder; an outgoing call that
+  offers only them may still be refused. Their static payload types (0, 8,
+  9) count without an rtpmap line (RFC 3551 6). They have no NO_DATA: the
+  keepalive for G.711 is 20 ms of silence (0xd5 A-law, 0xff mu-law); G.722
+  has no constant silence code (adaptive ADPCM), so it gets none, and a
+  network that drops silent media may drop a held G.722 call.
+- **Video (ViLTE, GSMA IR.94).** `ims_modem option video`: the REGISTER and
+  the calls carry `;video` (RFC 3840, IR.94 2.2.1), a call with video gets
+  a second relay stream, H.264/H.265 pass 1:1 with their fmtp, rtcp-fb and
+  imageattr, the transport profile (RTP/AVPF) as it came. Off by default:
+  a network that sees `;video` offers video to a phone that may have none.
+  Every m-line of an offer stays in place in the answer, refused ones with
+  port 0 (RFC 3264 6) — before, an offer with video got an answer with the
+  audio line alone. An incoming video call is answered with video by the
+  UE (before the phone); a phone that refuses the video gets it taken off
+  the network side by a re-INVITE once the call stands. With
+  preconditions our segment is up only once every stream has its
+  dedicated bearer: QCI 1 for the voice, QCI 2 for the video (TS 23.203
+  table 6.1.7, `line_ue.uc` `qci_missing`); after 10 s it goes on and logs
+  what was missing.
+
 ## 6. Test device
 
 The Chateau, with two modems. Until 2026-11-19 the RG650E (newest firmware

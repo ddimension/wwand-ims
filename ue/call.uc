@@ -135,31 +135,163 @@ export function sdp_offer(addr, port, session, qos, version)
 	return join('\r\n', s) + '\r\n';
 }
 
-// the answer to a network offer: the first of AMR-WB, AMR it carries, with
-// the offer's payload type and fmtp (octet-align, mode-set stay as offered:
-// the media is passed through, not re-encoded), plus its telephone-event of
-// the same clock. null when neither codec is offered.
-export function sdp_answer(offer, addr, port, session, qos, version)
+// the speech codecs the UE may pass between the legs (the RTP is relayed
+// 1:1, so only what the network speaks AND the phone or PBX takes): rtpmap
+// name and the RTP clock they always run at. GSMA IR.92 requires AMR and
+// AMR-WB of every VoLTE UE, EVS is optional (TS 26.114 5.2.1); G.722 and
+// G.711 are no IMS mobile codecs, but a network's media gateway may take
+// them (Vodafone DE offered G.722 and PCMA on an incoming call, RG650E,
+// 2026-11-14), which spares a G.711 phone a transcoder. G.722 runs at an
+// RTP clock of 8000 although it samples at 16 kHz (RFC 3551 4.5.2).
+export const UE_CODECS = {
+	'evs':    { re: /^EVS\/16000/i,    rate: 16000 },
+	'amr-wb': { re: /^AMR-WB\/16000/i, rate: 16000 },
+	'amr':    { re: /^AMR\/8000/i,     rate: 8000 },
+	'g722':   { re: /^G722\/8000/i,    rate: 8000 },
+	'pcma':   { re: /^PCMA\/8000/i,    rate: 8000 },
+	'pcmu':   { re: /^PCMU\/8000/i,    rate: 8000 },
+};
+const SPEECH = /^(EVS|AMR-WB|AMR|G722|PCMA|PCMU)\//i;
+
+// static payload types (RFC 3551 6) need no rtpmap line, and a G.711 phone
+// often sends none: their names as if it had
+const STATIC_PT = { '0': 'PCMU/8000', '8': 'PCMA/8000', '9': 'G722/8000' };
+const DEFAULT_PREFER = [ 'amr-wb', 'amr' ];
+
+// the audio direction of an SDP: sendrecv | sendonly | recvonly | inactive.
+// A media-level attribute wins over a session-level one (RFC 4566 6). The
+// old hold, c=0.0.0.0 (RFC 2543; RFC 3264 8.4 still asks to understand
+// it), says "do not send to me" and counts as sendonly, which is what the
+// phones that use it mean (they play their own music on hold or nothing).
+export function sdp_dir(sdp)
 {
-	let pts = null, rtpmap = {}, fmtp = {};
-	let in_audio = false;
-	for (let l in split(replace(offer ?? '', /\r/g, ''), '\n')) {
+	let sess = null, media = null, in_audio = false, any_m = false, zero = false;
+	for (let l in split(replace(sdp ?? '', /\r/g, ''), '\n')) {
 		let m;
-		if ((m = match(l, /^m=(\S+) [0-9]+ RTP\/AVP (.*)$/))) {
+		if ((m = match(l, /^m=(\S+) /))) {
 			in_audio = (m[1] == 'audio');
-			if (in_audio && pts == null)
-				pts = split(trim(m[2]), /\s+/);
+			any_m = true;
 		}
-		else if (in_audio && (m = match(l, /^a=rtpmap:([0-9]+) (.+)$/)))
-			rtpmap[m[1]] = trim(m[2]);
-		else if (in_audio && (m = match(l, /^a=fmtp:([0-9]+) (.+)$/)))
-			fmtp[m[1]] = trim(m[2]);
+		else if ((m = match(l, /^a=(sendrecv|sendonly|recvonly|inactive)\s*$/))) {
+			if (in_audio)
+				media = m[1];
+			else if (!any_m)
+				sess = m[1];
+		}
+		else if (match(l, /^c=IN IP4 0\.0\.0\.0\s*$/) && (!any_m || in_audio))
+			zero = true;
 	}
-	let pick = (re) => filter(pts ?? [], (p) => match(rtpmap[p] ?? '', re))[0];
-	let codec = pick(/^AMR-WB\/16000/i), rate = 16000;
-	if (codec == null) {
-		codec = pick(/^AMR\/8000/i);
-		rate = 8000;
+	let d = media ?? sess ?? 'sendrecv';
+	return (zero && d == 'sendrecv') ? 'sendonly' : d;
+}
+
+// An SDP cut into its session part and its m-line sections, in order:
+// { head: [ lines ], media: [ { kind, port, proto, fmts: [ pt ], lines: [ the
+// section's lines after its m-line ], rtpmap: { pt: 'H264/90000' }, fmtp: { pt: '...' } } ] }
+export function sdp_sections(sdp)
+{
+	let out = { head: [], media: [] }, cur = null;
+	for (let l in split(replace(sdp ?? '', /\r/g, ''), '\n')) {
+		if (!length(l))
+			continue;
+		let m = match(l, /^m=(\S+) ([0-9]+)(\/[0-9]+)? (\S+) ?(.*)$/);
+		if (m) {
+			cur = { kind: m[1], port: +m[2], proto: m[4], fmts: split(trim(m[5]), /\s+/), lines: [], rtpmap: {}, fmtp: {} };
+			push(out.media, cur);
+			continue;
+		}
+		if (!cur) {
+			push(out.head, l);
+			continue;
+		}
+		push(cur.lines, l);
+		let a;
+		if ((a = match(l, /^a=rtpmap:([0-9]+) (.+)$/)))
+			cur.rtpmap[a[1]] = trim(a[2]);
+		else if ((a = match(l, /^a=fmtp:([0-9]+) (.+)$/)))
+			cur.fmtp[a[1]] = trim(a[2]);
+	}
+	for (let sec in out.media)
+		for (let f in sec.fmts)
+			if (sec.rtpmap[f] == null && STATIC_PT[f] != null)
+				sec.rtpmap[f] = STATIC_PT[f];
+	return out;
+}
+
+// the direction an answer gives to an offered one (RFC 3264 6.1): a
+// sendonly offer is answered recvonly and the other way round
+const ANSWER_DIR = { sendrecv: 'sendrecv', sendonly: 'recvonly', recvonly: 'sendonly', inactive: 'inactive' };
+
+// the direction of one section, or of the session when it states none
+let sect_dir = (sec, head) => {
+	for (let l in sec.lines) {
+		let m = match(l, /^a=(sendrecv|sendonly|recvonly|inactive)\s*$/);
+		if (m)
+			return m[1];
+	}
+	for (let l in head) {
+		let m = match(l, /^a=(sendrecv|sendonly|recvonly|inactive)\s*$/);
+		if (m)
+			return m[1];
+	}
+	return 'sendrecv';
+};
+
+// a section this leg does not take: port 0 (RFC 3264 6/8.2). An answer must
+// keep every m-line of the offer in its place, refused ones included, or
+// the far end cannot tell which stream was refused.
+let sect_refused = (sec) => sprintf('m=%s 0 %s %s', sec.kind, sec.proto, sec.fmts[0] ?? '0');
+
+// Video (ViLTE, GSMA IR.94): H.264 and H.265 relayed 1:1 like the audio,
+// payload types, fmtp (profile-level-id, sprop-parameter-sets), rtcp-fb
+// (the PLI/FIR/NACK feedback IR.94 2.4.3 requires over RTP/AVPF) and
+// imageattr kept, the transport profile as it came. Only one payload
+// type in an answer (RFC 3264 6.1 allows more, but the relay does not
+// rewrite payload types and a sender may pick any answered one). null when
+// the section carries no H.264/H.265.
+let video_block = (sec, head, vport, qos, answer, offer_side) => {
+	let keep = filter(sec.fmts, (p) => match(sec.rtpmap[p] ?? '', /^(H264|H265)\//i));
+	if (!length(keep))
+		return null;
+	if (answer)
+		keep = [ keep[0] ];
+	let s = [ sprintf('m=video %d %s %s', vport, sec.proto, join(' ', keep)) ];
+	for (let l in sec.lines) {
+		let a = match(l, /^a=(rtpmap|fmtp|rtcp-fb|imageattr|framesize):(\S+)/);
+		if (match(l, /^(b=|a=framerate:)/))
+			push(s, l);
+		else if (a && (a[2] == '*' || index(keep, a[2]) >= 0))
+			push(s, l);
+	}
+	let d = sect_dir(sec, head);
+	push(s, 'a=' + (answer ? ANSWER_DIR[d] : d));
+	if (qos)
+		push(s, ...qos_lines(qos, offer_side));
+	return s;
+};
+
+// the answer to a network offer: the first codec of `prefer` (UE_CODECS
+// names, default AMR-WB then AMR: EVS only when the LAN side was declared
+// to take it, sip_gateway list ue_codec) the offer carries, with the
+// offer's payload type and fmtp (octet-align, mode-set, EVS br/bw stay as
+// offered: the media is passed through, not re-encoded), plus its
+// telephone-event of the same clock. Video with vport (the line takes
+// video, ims_modem option video), else refused like every other m-line.
+// null when none of the speech codecs is offered.
+export function sdp_answer(offer, addr, port, session, qos, version, prefer, vport)
+{
+	let sx = sdp_sections(offer);
+	let au = filter(sx.media, (x) => x.kind == 'audio' && match(x.proto, /^RTP\/AVP/))[0];
+	let pts = au?.fmts ?? [], rtpmap = au?.rtpmap ?? {}, fmtp = au?.fmtp ?? {};
+	let pick = (re) => filter(pts, (p) => match(rtpmap[p] ?? '', re))[0];
+	let codec = null, rate = null;
+	for (let n in (length(prefer ?? []) ? prefer : DEFAULT_PREFER)) {
+		let k = UE_CODECS[lc(n)];
+		codec = k ? pick(k.re) : null;
+		if (codec != null) {
+			rate = k.rate;
+			break;
+		}
 	}
 	if (codec == null)
 		return null;
@@ -172,45 +304,50 @@ export function sdp_answer(offer, addr, port, session, qos, version)
 		's=-',
 		sprintf('c=IN %s %s', fam, addr),
 		't=0 0',
-		sprintf('m=audio %d RTP/AVP %s', port, dtmf != null ? codec + ' ' + dtmf : codec),
-		'b=AS:41',
-		sprintf('a=rtpmap:%s %s', codec, rtpmap[codec]),
 	];
-	if (fmtp[codec])
-		push(s, sprintf('a=fmtp:%s %s', codec, fmtp[codec]));
-	if (dtmf != null) {
-		push(s, sprintf('a=rtpmap:%s %s', dtmf, rtpmap[dtmf]));
-		push(s, sprintf('a=fmtp:%s 0-15', dtmf));
+	for (let sec in sx.media) {
+		if (sec === au) {
+			push(s, sprintf('m=audio %d %s %s', port, au.proto, dtmf != null ? codec + ' ' + dtmf : codec),
+				'b=AS:41', sprintf('a=rtpmap:%s %s', codec, rtpmap[codec]));
+			if (fmtp[codec])
+				push(s, sprintf('a=fmtp:%s %s', codec, fmtp[codec]));
+			if (dtmf != null) {
+				push(s, sprintf('a=rtpmap:%s %s', dtmf, rtpmap[dtmf]));
+				push(s, sprintf('a=fmtp:%s 0-15', dtmf));
+			}
+			push(s, 'a=ptime:20', 'a=maxptime:240', 'a=' + ANSWER_DIR[sdp_dir(offer)]);
+			if (qos)
+				push(s, ...qos_lines(qos, false));
+			continue;
+		}
+		let v = (sec.kind == 'video' && vport && sec.port) ? video_block(sec, sx.head, vport, qos, true, false) : null;
+		if (v)
+			push(s, ...v);
+		else
+			push(s, sect_refused(sec));
 	}
-	push(s, 'a=ptime:20', 'a=maxptime:240', 'a=sendrecv');
-	if (qos)
-		push(s, ...qos_lines(qos, false));
 	return join('\r\n', s) + '\r\n';
 }
 
-// The audio of `src` (an SDP from the other leg of a B2BUA) for this leg:
-// only AMR-WB, AMR and telephone-event, with their payload types, rtpmap
-// and fmtp unchanged, so the RTP can be relayed 1:1 (no transcoding, no
-// payload type rewrite); address and port are ours. null when src carries
-// neither AMR-WB nor AMR.
-export function sdp_relay(src, addr, port, session, qos, version)
+// The media of `src` (an SDP from the other leg of a B2BUA) for this leg:
+// the audio with only the UE_CODECS and telephone-event, their payload
+// types, rtpmap and fmtp unchanged, so the RTP can be relayed 1:1 (no
+// transcoding, no payload type rewrite); address and ports are ours. With
+// vport a video m-line goes across as well (video_block); without it, and
+// for any other m-line, the section stays in its place refused (port 0),
+// as an answer must keep them. null when src carries none of the
+// UE_CODECS.
+export function sdp_relay(src, addr, port, session, qos, version, vport)
 {
-	let pts = null, rtpmap = {}, fmtp = {};
-	let in_audio = false;
-	for (let l in split(replace(src ?? '', /\r/g, ''), '\n')) {
-		let m;
-		if ((m = match(l, /^m=(\S+) [0-9]+ RTP\/AVP (.*)$/))) {
-			in_audio = (m[1] == 'audio');
-			if (in_audio && pts == null)
-				pts = split(trim(m[2]), /\s+/);
-		}
-		else if (in_audio && (m = match(l, /^a=rtpmap:([0-9]+) (.+)$/)))
-			rtpmap[m[1]] = trim(m[2]);
-		else if (in_audio && (m = match(l, /^a=fmtp:([0-9]+) (.+)$/)))
-			fmtp[m[1]] = trim(m[2]);
-	}
-	let keep = filter(pts ?? [], (p) => match(rtpmap[p] ?? '', /^(AMR-WB|AMR|telephone-event)\//i));
-	if (!length(filter(keep, (p) => match(rtpmap[p], /^AMR/i))))
+	let sx = sdp_sections(src);
+	let au = filter(sx.media, (x) => x.kind == 'audio' && match(x.proto, /^RTP\/AVP/))[0];
+	let pts = au?.fmts ?? [], rtpmap = au?.rtpmap ?? {}, fmtp = au?.fmtp ?? {};
+	// the direction goes across too: it is how a hold reaches the other leg
+	// (RFC 3264 8.4). A fixed sendrecv here answered every hold with "keep
+	// sending", and the held side's media watchdog then ended the call.
+	let dir = sdp_dir(src);
+	let keep = filter(pts, (p) => match(rtpmap[p] ?? '', SPEECH) || match(rtpmap[p] ?? '', /^telephone-event\//i));
+	if (!length(filter(keep, (p) => match(rtpmap[p], SPEECH))))
 		return null;
 
 	let fam = index(addr, ':') >= 0 ? 'IP6' : 'IP4';
@@ -220,37 +357,65 @@ export function sdp_relay(src, addr, port, session, qos, version)
 		's=-',
 		sprintf('c=IN %s %s', fam, addr),
 		't=0 0',
-		sprintf('m=audio %d RTP/AVP %s', port, join(' ', keep)),
-		'b=AS:41',
 	];
-	for (let p in keep) {
-		push(s, sprintf('a=rtpmap:%s %s', p, rtpmap[p]));
-		if (fmtp[p])
-			push(s, sprintf('a=fmtp:%s %s', p, fmtp[p]));
+	for (let sec in sx.media) {
+		if (sec === au) {
+			// the transport profile as it came: an answer must keep the offer's
+			// (RFC 3264 6), and RTP/AVPF is RTP/AVP with feedback on top
+			push(s, sprintf('m=audio %d %s %s', port, au.proto, join(' ', keep)), 'b=AS:41');
+			for (let p in keep) {
+				push(s, sprintf('a=rtpmap:%s %s', p, rtpmap[p]));
+				if (fmtp[p])
+					push(s, sprintf('a=fmtp:%s %s', p, fmtp[p]));
+			}
+			push(s, 'a=ptime:20', 'a=maxptime:240', 'a=' + dir);
+			if (qos)
+				push(s, ...qos_lines(qos, true));
+			continue;
+		}
+		let v = (sec.kind == 'video' && vport && sec.port) ? video_block(sec, sx.head, vport, qos, false, true) : null;
+		if (v)
+			push(s, ...v);
+		else
+			push(s, sect_refused(sec));
 	}
-	push(s, 'a=ptime:20', 'a=maxptime:240', 'a=sendrecv');
-	if (qos)
-		push(s, ...qos_lines(qos, true));
 	return join('\r\n', s) + '\r\n';
 }
 
-// the far end's RTP address in an SDP: { address, port } or null
-export function sdp_media(sdp)
+// the far end's RTP address of one kind of media in an SDP (audio by
+// default): { address, port } or null; a refused stream (port 0) is null.
+// A media-level c= line wins over the session's.
+export function sdp_media(sdp, kind)
 {
-	let c = match(sdp ?? '', /(^|\n)c=IN IP[46] ([^\r\n ]+)/);
-	let m = match(sdp ?? '', /(^|\n)m=audio ([0-9]+) /);
-	return (c && m) ? { address: c[2], port: +m[2] } : null;
+	let sx = sdp_sections(sdp);
+	let sec = filter(sx.media, (x) => x.kind == (kind ?? 'audio'))[0];
+	if (!sec || !sec.port)
+		return null;
+	let c = null;
+	for (let l in [ ...sx.head, ...sec.lines ]) {
+		let m = match(l, /^c=IN IP[46] (\S+)/);
+		if (m)
+			c = m[1];
+	}
+	return c ? { address: c, port: sec.port } : null;
+}
+
+// true when an SDP carries a video stream that is not refused
+export function sdp_has_video(sdp)
+{
+	return length(filter(sdp_sections(sdp).media, (x) => x.kind == 'video' && x.port > 0)) > 0;
 }
 
 // o: { ue_addr, port_c, port_s, pcscf: { addr, port_s, port_c }, route: [ ... ],
 //      impu, contact_user, imei_urn, pani, sec_verify, rtp_port, timer, send,
 //      log, t1, user_agent, call_id, from_tag, preconditions, qos_wait, mt_mode,
-//      alert_delay }
+//      alert_delay, codecs, video, video_port }
 //
 // preconditions (default true): offer them on dial(), and use them on an
-// incoming call whose offer carries them. qos_wait(cb) is called once per
-// call that uses them and calls cb() when our own segment is ready (the QCI 1
-// bearer on the IMS PDN); without it our segment counts as ready at once.
+// incoming call whose offer carries them. qos_wait(cb, { video }) is called
+// once per call that uses them and calls cb() when our own segment is ready
+// (the QCI 1 bearer on the IMS PDN, and QCI 2 for a call with video);
+// without it our segment counts as ready at once.
 export function create(o)
 {
 	let self = {
@@ -284,7 +449,8 @@ export function create(o)
 	let offer_fn = null;           // MO: builds our offer (dial opts.offer)
 
 	// our segment: the hook (or at once), then on_local_ready()
-	let qos_start = () => {
+	// what = { video }: a call with video waits for its video bearer too
+	let qos_start = (what) => {
 		let done = false;
 		let go = () => {
 			if (done || self.state == 'ended' || !self.pre)
@@ -295,14 +461,16 @@ export function create(o)
 			on_local_ready?.();
 		};
 		if (o.qos_wait)
-			o.qos_wait(go);
+			o.qos_wait(go, what ?? {});
 		else
 			timer(0, go);
 	};
 
 	let default_route = length(o.route ?? []) ? o.route : [ sprintf('<sip:%s;lr>', hostport(o.pcscf.addr, o.pcscf.port_s)) ];
-	let contact = sprintf('<sip:%s@%s>;+sip.instance="<%s>";+g.3gpp.icsi-ref="%s"',
-		o.contact_user, hostport(o.ue_addr, o.port_s), o.imei_urn, MMTEL);
+	// ;video (RFC 3840): this UE takes video calls (GSMA IR.94 2.2.1, the
+	// same tag as in the REGISTER); only when the line does (option video)
+	let contact = sprintf('<sip:%s@%s>;+sip.instance="<%s>";+g.3gpp.icsi-ref="%s"%s',
+		o.contact_user, hostport(o.ue_addr, o.port_s), o.imei_urn, MMTEL, o.video ? ';video' : '');
 
 	let emit = (name, data) => {
 		log('info', sprintf('call: %s%s', name, data != null ? sprintf(' %J', data) : ''));
@@ -569,6 +737,11 @@ export function create(o)
 		self.target = uri;
 		self.state = 'calling';
 		self.anon = !!opts?.privacy;	// CLIR: withhold our number from the callee
+		// a B2BUA builds our SDP with its own o= session id; every later SDP
+		// of this leg (reoffer, an answer in the dialog) must keep it and
+		// count its version up (RFC 3264 8), so it is taken over here
+		if (opts?.session != null)
+			session = version = opts.session;
 		let branch = 'z9hG4bK' + rnd_hex(8);
 		if (o.preconditions !== false)
 			self.pre = { local: false, remote: false };
@@ -594,7 +767,7 @@ export function create(o)
 
 		on_local_ready = mo_update;
 		if (self.pre)
-			qos_start();
+			qos_start({ video: sdp_has_video(body) });
 		let buf = SIP.build(sprintf('INVITE %s SIP/2.0', uri), hs, body);
 		self.invite = { branch: branch, cseq: self.cseq, buf: buf, route: default_route };
 		tx_start('INVITE', branch, buf, (r) => {
@@ -661,6 +834,7 @@ export function create(o)
 	let reply = (req, status, reason, extra, body) => {
 		o.send(SIP.response(req, status, reason, { headers: extra }, body), o.pcscf.addr, o.pcscf.port_s, o.port_c);
 	};
+	let reply_raw = (buf) => o.send(buf, o.pcscf.addr, o.pcscf.port_s, o.port_c);
 
 	// ---- incoming (UAS, RFC 3261 13.3 / 17.2.1, RFC 3262 3) --------------------
 	//
@@ -748,7 +922,7 @@ export function create(o)
 			return;
 		if (p.local && !p.told_local && p.prack_ok && !p.update_sent) {
 			p.update_sent = true;
-			let body = sdp_answer(self.offer, o.ue_addr, o.rtp_port, session, { local: true, remote: p.remote }, next_ver());
+			let body = sdp_answer(self.offer, o.ue_addr, o.rtp_port, session, { local: true, remote: p.remote }, next_ver(), o.codecs, o.video_port);
 			send_update(body, (r) => {
 				if (!r || r.status >= 300)
 					return log('warn', sprintf('call: UPDATE %s', r ? r.status : 'timed out'));
@@ -803,7 +977,7 @@ export function create(o)
 			self.pre = { local: false, remote: q.local, told_local: false };
 
 		self.answer = sdp_answer(msg.body, o.ue_addr, o.rtp_port, session,
-			self.pre ? { local: false, remote: self.pre.remote, conf: !self.pre.remote } : null, version);
+			self.pre ? { local: false, remote: self.pre.remote, conf: !self.pre.remote } : null, version, o.codecs, o.video_port);
 		if (!self.answer)
 			return uas_final_error(488, 'Not Acceptable Here', 'rejected');
 
@@ -826,7 +1000,7 @@ export function create(o)
 				[ 'Require', '100rel, precondition' ], [ 'RSeq', sprintf('%d', ++self.uas.rseq) ],
 				[ 'Content-Type', 'application/sdp' ] ], self.answer),
 				() => log('warn', 'call: no PRACK for the 183'));
-			qos_start();
+			qos_start({ video: sdp_has_video(self.answer) });
 			return;
 		}
 
@@ -932,7 +1106,7 @@ export function create(o)
 				self.pre.remote = q.local;
 			let has = length(msg.body ?? '') > 0;
 			let ans = has ? sdp_answer(msg.body, o.ue_addr, o.rtp_port, session,
-				{ local: self.pre.local, remote: self.pre.remote }, next_ver()) : '';
+				{ local: self.pre.local, remote: self.pre.remote }, next_ver(), o.codecs, o.video_port) : '';
 			let ex = [ [ 'Contact', contact ] ];
 			if (has)
 				push(ex, [ 'Content-Type', 'application/sdp' ]);
@@ -954,12 +1128,148 @@ export function create(o)
 		return false;
 	};
 
+	// ---- offers inside the confirmed dialog, both ways -------------------------
+	//
+	// A B2BUA (sipd) sets self.on_offer to see the network's re-INVITE and
+	// UPDATE once the call is up, and answers them through `respond`:
+	//
+	//   self.on_offer(method, body, respond) -> true when it answers (now or later)
+	//   respond(status, reason, build, on_ack)
+	//     build(session, version, qos) -> the SDP of the response, or null
+	//     on_ack(body): an offerless re-INVITE gets our offer in the 200, the
+	//       network's answer comes in the ACK and goes there
+	//
+	// Without it (or when it returns false) the offer is answered here, as
+	// before: AMR-WB/AMR from the offer. That is only right while the codec
+	// cannot change, which a B2BUA cannot promise its other leg.
+	//
+	// self.reoffer(method, build, cb) sends one of ours: re-INVITE or UPDATE
+	// with build(session, version, qos) as the offer, cb(response or null).
+	//
+	// One offer at a time in each direction (RFC 3261 14.1/14.2): theirs while
+	// ours runs gets 491, a second of theirs while the first is unanswered 500
+	// with Retry-After.
+
+	let st_offer = null;      // the network's offer being answered: { branch, cseq, method, last, done, ... }
+	let my_offer = null;      // ours in flight: { method, branch, cseq }
+	let my_ack = null;        // the ACK of our last re-INVITE 2xx: { cseq, buf } (resent on a 2xx retransmission)
+
+	let in_dialog_qos = (q) => (self.pre && q) ? { local: self.pre.local, remote: q.local } : null;
+
+	let st_stop = () => {
+		st_offer?.retx?.cancel();
+		st_offer?.timeout?.cancel();
+		if (st_offer) {
+			st_offer.retx = null;
+			st_offer.timeout = null;
+		}
+	};
+
+	let offer_request = (msg) => {
+		let m = msg.method;
+		let branch = SIP.param(SIP.all(msg, 'via')[0], 'branch');
+		let cs = SIP.cseq(msg);
+		if (st_offer && st_offer.branch == branch) {      // a retransmission
+			if (st_offer.last)
+				reply_raw(st_offer.last);
+			return true;
+		}
+		if (my_offer) {
+			reply(msg, 491, 'Request Pending');
+			return true;
+		}
+		if (st_offer && !st_offer.done) {
+			reply(msg, 500, 'Server Internal Error', [ [ 'Retry-After', '1' ] ]);
+			return true;
+		}
+		st_stop();
+		let c = SIP.get(msg, 'contact');
+		if (c)
+			self.remote = SIP.uri_of(c);   // a target refresh (RFC 3261 12.2.2)
+		let has = length(msg.body ?? '') > 0;
+		let q = has ? qos_parse(msg.body) : null;
+		if (self.pre && q) {
+			self.pre.remote = q.local;
+			if (self.pre.local)
+				self.pre.told_local = true;
+		}
+		let st = { branch: branch, cseq: cs?.seq, method: m, done: false, last: null, on_ack: null };
+		st_offer = st;
+		if (m == 'INVITE') {
+			st.last = SIP.response(msg, 100, 'Trying', {}, '');
+			reply_raw(st.last);
+		}
+		let respond = (status, reason, build, on_ack) => {
+			if (st.done || st_offer !== st)
+				return false;
+			st.done = true;
+			let ex = [ [ 'Contact', contact ] ];
+			let body = (status < 300 && build) ? build(session, next_ver(), in_dialog_qos(q)) : null;
+			if (status >= 300 && status < 400)
+				body = null;
+			if (body)
+				push(ex, [ 'Content-Type', 'application/sdp' ]);
+			if (status == 491 || status == 500)
+				push(ex, [ 'Retry-After', '1' ]);
+			let buf = SIP.response(msg, status, reason, { headers: ex }, body ?? '');
+			st.last = buf;
+			st.on_ack = on_ack;
+			if (m != 'INVITE' || status >= 300) {
+				reply_raw(buf);
+				return true;
+			}
+			// a 2xx to an INVITE is ours to resend until the ACK (RFC 3261
+			// 13.3.1.4); without one the dialog is broken: BYE
+			let wait = t1, tick;
+			tick = () => {
+				if (st_offer !== st || !st.last)
+					return;
+				reply_raw(buf);
+				st.retx = timer(wait, tick);
+				wait = (wait * 2 <= t2) ? wait * 2 : t2;
+			};
+			tick();
+			st.timeout = timer(64 * t1, () => {
+				if (st_offer !== st || !st.retx)
+					return;
+				st_stop();
+				log('warn', 'call: no ACK for the 200 to a re-INVITE, sending BYE');
+				self.hangup();
+			});
+			return true;
+		};
+		if (self.on_offer?.(m, has ? msg.body : null, respond))
+			return true;
+		// nobody else answers it: here, from the offer itself
+		st_offer = null;
+		let qos = in_dialog_qos(q);
+		let ex = [ [ 'Contact', contact ] ];
+		if (has)
+			push(ex, [ 'Content-Type', 'application/sdp' ]);
+		reply(msg, 200, 'OK', ex, has ? (sdp_answer(msg.body, o.ue_addr, o.rtp_port, session, qos, next_ver(), o.codecs, o.video_port) ??
+			sdp_offer(o.ue_addr, o.rtp_port, session, qos, next_ver())) : '');
+		return true;
+	};
+
 	let on_request = (msg) => {
 		let m = msg.method;
 		if (self.role == 'uas' && uas_request(msg))
 			return true;
-		if (m == 'ACK')
+		if (m == 'ACK') {
+			// the ACK of our 2xx to a re-INVITE of theirs; an offerless one
+			// carries their answer
+			let cs = SIP.cseq(msg);
+			if (st_offer && st_offer.method == 'INVITE' && cs?.seq == st_offer.cseq && st_offer.retx) {
+				st_stop();
+				let cb = st_offer.on_ack;
+				st_offer.on_ack = null;
+				if (cb && length(msg.body ?? ''))
+					cb(msg.body);
+			}
 			return true;
+		}
+		if ((m == 'UPDATE' || m == 'INVITE') && self.state == 'confirmed')
+			return offer_request(msg);
 		if (m == 'BYE') {
 			reply(msg, 200, 'OK');
 			let rs = SIP.all(msg, 'reason');
@@ -982,8 +1292,16 @@ export function create(o)
 					self.pre.told_local = true;
 			}
 			let qos = (self.pre && q) ? { local: self.pre.local, remote: self.pre.remote } : null;
-			reply(msg, 200, 'OK', ex, has ? (sdp_answer(msg.body, o.ue_addr, o.rtp_port, session, qos, next_ver()) ??
+			reply(msg, 200, 'OK', ex, has ? (sdp_answer(msg.body, o.ue_addr, o.rtp_port, session, qos, next_ver(), o.codecs, o.video_port) ??
 				sdp_offer(o.ue_addr, o.rtp_port, session, qos, next_ver())) : '');
+			return true;
+		}
+		// the progress of a transfer we asked for (REFER, RFC 3515 2.4.4): to
+		// whoever placed the REFER; the 200 is ours to give either way
+		if (m == 'NOTIFY' && self.on_notify) {
+			reply(msg, 200, 'OK');
+			self.on_notify({ event: SIP.get(msg, 'event'), state: SIP.get(msg, 'subscription-state'),
+				type: SIP.get(msg, 'content-type'), body: msg.body ?? '' });
 			return true;
 		}
 		if (m == 'OPTIONS' || m == 'NOTIFY' || m == 'INFO') {
@@ -1020,7 +1338,89 @@ export function create(o)
 				tx_stop(branch);
 				t.cb(msg);
 			}
+			else if (t && t.method == 'INVITE') {
+				// a provisional to our re-INVITE: no more retransmissions
+				// (RFC 3261 17.1.1.2); Timer B still bounds the wait
+				t.retx?.cancel();
+				t.retx = null;
+			}
+			else if (!t && cs.method == 'INVITE' && msg.status >= 200 && msg.status < 300 &&
+			         my_ack && my_ack.cseq == cs.seq)
+				// the 2xx again: our ACK was lost (RFC 3261 13.2.2.4)
+				o.send(my_ack.buf, o.pcscf.addr, o.pcscf.port_s, o.port_c);
 		}
+		return true;
+	};
+
+	// Explicit Communication Transfer (TS 24.629 4.5.2.2): a REFER to the
+	// remote party in this confirmed dialog. refer_to is the Refer-To value
+	// as it goes out (a blind transfer: the target's URI; a consultative one:
+	// that URI with ?Replaces= naming the other dialog, RFC 3891). cb(the
+	// final response, or null on a timeout). The progress comes as NOTIFYs
+	// with Event: refer, handed to self.on_notify when set. false when the
+	// dialog is not confirmed.
+	self.refer = function(refer_to, cb) {
+		if (self.state != 'confirmed')
+			return false;
+		let branch = 'z9hG4bK' + rnd_hex(8);
+		let buf = in_dialog('REFER', branch, ++self.cseq, [ [ 'Contact', contact ], [ 'Refer-To', refer_to ],
+			[ 'Referred-By', sprintf('<%s>', o.impu) ] ]);
+		tx_start('REFER', branch, buf, (r) => cb?.(r));
+		return true;
+	};
+
+	// the dialog's identifiers, for a Replaces another dialog names (RFC
+	// 3891 3): ours and the remote party's tag, and where it can be reached
+	self.dialog_id = () => ({
+		call_id: self.call_id, local_tag: self.from_tag,
+		remote_tag: (self.role == 'uas') ? SIP.param(self.uas?.peer, 'tag') : self.to_tag,
+		remote_uri: (self.role == 'uas') ? SIP.uri_of(self.uas?.peer) : self.target,
+	});
+
+	// one offer of ours in the confirmed dialog (see "offers inside the
+	// confirmed dialog" above); false when it cannot go now (not confirmed,
+	// or an offer is already in flight either way: the caller answers 491)
+	self.reoffer = function(method, build, cb) {
+		if (self.state != 'confirmed' || my_offer || (st_offer && !st_offer.done))
+			return false;
+		// with preconditions in use, a later offer states them as met
+		// (RFC 3312 5: the current status of both segments)
+		let qos = self.pre ? { local: true, remote: true } : null;
+		let body = build(session, next_ver(), qos);
+		if (!body)
+			return false;
+		let branch = 'z9hG4bK' + rnd_hex(8);
+		let cseq = ++self.cseq;
+		let hs = [ [ 'Contact', contact ], [ 'Allow', ALLOW ], [ 'Content-Type', 'application/sdp' ] ];
+		if (method == 'INVITE')
+			push(hs, [ 'Supported', '100rel, timer, replaces' ]);
+		let buf = in_dialog(method, branch, cseq, hs, body);
+		my_offer = { method: method, branch: branch, cseq: cseq };
+		tx_start(method, branch, buf, (r) => {
+			my_offer = null;
+			// a 2xx refreshes the remote target (RFC 3261 12.2.1.2): before
+			// the ACK, which goes to it
+			if (r && r.status < 300) {
+				let c = SIP.get(r, 'contact');
+				if (c)
+					self.remote = SIP.uri_of(c);
+			}
+			if (r && method == 'INVITE') {
+				if (r.status < 300) {
+					let ack = in_dialog('ACK', 'z9hG4bK' + rnd_hex(8), cseq);
+					my_ack = { cseq: cseq, buf: ack };
+					o.send(ack, o.pcscf.addr, o.pcscf.port_s, o.port_c);
+				}
+				else    // hop by hop, the re-INVITE's branch (RFC 3261 17.1.1.3)
+					o.send(in_dialog('ACK', branch, cseq), o.pcscf.addr, o.pcscf.port_s, o.port_c);
+			}
+			if (r && r.status < 300) {
+				let q = qos_parse(r.body);
+				if (self.pre && q)
+					self.pre.remote = q.local;
+			}
+			cb?.(r);
+		});
 		return true;
 	};
 

@@ -33,6 +33,16 @@ broken or absent on 5G modules, and sipd has no bridge from them to the
 phone's RTP — a call rang and stayed silent (ddimension/wwand-ims#2). sipd
 runs a configured `qmi` as `ue` and logs that. Details: `docs/design.md`. (The per-device research notes are kept outside the published repository.)
 
+**Call features beyond a plain call** (2026-12-03, host tests only so far,
+not yet on hardware): hold and resume either way (the re-INVITE goes to the
+other leg, `a=sendonly`/`inactive` with it); two calls at once (call
+waiting, a consultation call); call transfer (ECT, TS 24.629: the phone's
+REFER, blind or with `Replaces`, into the IMS dialog); DTMF from a phone
+that sends SIP INFO (turned into RFC 4733 events); EVS, G.722 and G.711
+passed through besides AMR-WB/AMR (`sip_gateway list ue_codec`); video
+calls (ViLTE, `ims_modem option video`, waiting for the QCI 2 bearer).
+`docs/design.md` section 5.13.
+
 ## The idea in one paragraph
 
 The router does the parts a plain SIP phone and a bare modem cannot: it gives
@@ -71,7 +81,7 @@ There are two ways to set them, and they are not equal:
 |---|---|---|
 | `ue/aka.uc` | ucode | IMS-AKA: USIM AUTHENTICATE over wwand's APDU channel, Digest AKAv1-MD5, identities from the IMSI |
 | `ue/secagree.uc` | ucode | sec-agree (TS 33.203): headers, ESP keys, the four SAs and their policies, over wwand core's `wwand_io.so` `xfrm` binding |
-| `ue/reg.uc`, `ue/call.uc`, `ue/regevent.uc` | ucode | the UE's registration, one call, and its reg-event subscription (the network ending the registration is noticed) |
+| `ue/reg.uc`, `ue/call.uc`, `ue/regevent.uc` | ucode | the UE's registration, its calls (re-offers both ways, REFER for a transfer), and its reg-event subscription (the network ending the registration is noticed) |
 | `plugins/ims.uc` | ucode, inside the wwand daemon | the modem-IMS backend: IMS state and call control over QMI |
 | `ctl/ims.uc` | ucode (wwandctl) | `wwandctl ims check\|fix\|setup\|mbn\|call` — prepares the modem and the router |
 | `sipd/` | ucode | SIP registrar + B2BUA; backend `ue` is the router's own IMS UE (operator profile by SIM, P-CSCF failover, RTP relay with a media watchdog, forwarding info to the LAN); backend `qmi`, the bridge to the plugin, is disabled for now (runs as `ue`) |

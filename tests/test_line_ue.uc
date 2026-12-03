@@ -211,4 +211,9 @@ let n = length(w.sent);
 w.advance(200000);
 eq([ length(w.sent), w.line.status().state ], [ n, 'stopped' ], 'stop: no further attempts');
 
+// the dedicated bearers a call waits for: QCI 1, and QCI 2 for video
+let QOS = [ '+CGEQOSRDP: 1,5,0,0,0,0', '+CGEQOSRDP: 2,1,128,128,128,128' ];
+eq([ LINE.qci_missing(QOS, [ 1 ]), LINE.qci_missing(QOS, [ 1, 2 ]), LINE.qci_missing([ ...QOS, '+CGEQOSRDP: 3,2' ], [ 1, 2 ]),
+     LINE.qci_missing(null, [ 1 ]) ], [ [], [ 2 ], [], [ 1 ] ], 'qci_missing: QCI 1 there, QCI 2 only with its bearer, nothing read');
+
 done();

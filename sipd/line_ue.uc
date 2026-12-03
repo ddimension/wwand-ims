@@ -5,7 +5,9 @@
 // the registration up, places calls and hands incoming ones to sipd.
 //
 //   let line = LINE.create({ bus, uloop, socket, xfrm, modem, iface, vrf,
-//                            relay, log, on_incoming, profile_for, trace })
+//                            relay, log, on_incoming, profile_for, trace, codecs, video })
+//   (codecs: the speech codecs the phone or PBX takes, ue/call.uc UE_CODECS
+//   names in preference order; default AMR-WB, AMR)
 //   (trace(dir, peer, text): every SIP message on the IMS side, optional)
 //   line.start()
 //   line.dial(number, ev, { offer(qos, ver), ims_port }) -> ue/call.uc call, or null
@@ -217,6 +219,19 @@ function SIP_user(msg, name)
 }
 
 // the SC from `AT+CSCA?` (+CSCA: "+491234",145), or null
+// the QCIs of `want` that have no bearer in AT+CGEQOSRDP's lines
+// (+CGEQOSRDP: <cid>,<QCI>,..., 3GPP TS 27.007 10.1.26); [] when all do
+export function qci_missing(lines, want)
+{
+	let have = {};
+	for (let l in lines ?? []) {
+		let m = match(l, /^\+CGEQOSRDP: *[0-9]+, *([0-9]+)(,|$)/);
+		if (m)
+			have[m[1]] = true;
+	}
+	return filter(want, (q) => !have[sprintf('%d', q)]);
+};
+
 export function smsc_from_csca(lines)
 {
 	for (let l in lines ?? []) {
@@ -476,7 +491,7 @@ export function create(o)
 			ue_addr: env.ue_addr, pcscf_addr: env.pcscf, port_c: pair[0], port_s: pair[1],
 			pani: env.pani, card: o.card ?? AKA.wwand_card(ubus_call, o.modem, o.slot), xfrm: o.xfrm,
 			instance: env.instance,
-			smsip: !!o.smsip, sa_opts: env.vrf ? {} : null, reqid: (o.reqid_base ?? 0x1500) + 0x10 * pair_ix,
+			smsip: !!o.smsip, video: !!o.video, sa_opts: env.vrf ? {} : null, reqid: (o.reqid_base ?? 0x1500) + 0x10 * pair_ix,
 			t1: env.prof?.t1, t2: env.prof?.t2, expires: env.prof?.expires,
 			algs: env.prof?.algs, ealgs: env.prof?.ealgs,
 			user_agent: env.prof?.user_agent, pcscf_port: env.prof?.pcscf_port,
@@ -818,16 +833,23 @@ export function create(o)
 
 	// ---- calls ----------------------------------------------------------------------
 
-	// our segment for preconditions: the QCI 1 bearer, in AT+CGEQOSRDP
-	let qos_wait = (cb) => {
+	// our segment for preconditions: the dedicated bearers, in AT+CGEQOSRDP
+	// (+CGEQOSRDP: <cid>,<QCI>,...): QCI 1 for the voice, and for a video
+	// call QCI 2 as well (TS 23.203 table 6.1.7: QCI 2 is conversational
+	// video; GSMA IR.94 2.4.4: the network sets it up for the video stream,
+	// as QCI 1 for the voice). Our segment is only up when every stream of
+	// the call has its bearer: reporting it earlier lets the far end ring
+	// while the video still has none. After 10 s it goes on regardless, and
+	// says what was missing.
+	let qos_wait = (cb, what) => {
 		let t0 = clock(true)[0], tick;
+		let want = what?.video ? [ 1, 2 ] : [ 1 ];
 		tick = () => {
-			let rr = at('AT+CGEQOSRDP', 2000);
-			for (let l in rr?.response ?? [])
-				if (match(l, /^\+CGEQOSRDP: *[0-9]+, *1(,|$)/))
-					return cb();
+			let missing = qci_missing(at('AT+CGEQOSRDP', 2000)?.response, want);
+			if (!length(missing))
+				return cb();
 			if (clock(true)[0] - t0 >= 10) {
-				log('warn', 'ue: no QCI 1 bearer after 10 s; going on');
+				log('warn', sprintf('ue: no %s bearer after 10 s; going on', join(' and ', map(missing, (q) => 'QCI ' + q))));
 				return cb();
 			}
 			uloop.timer(200, tick);
@@ -835,7 +857,7 @@ export function create(o)
 		tick();
 	};
 
-	let new_call = (rtp_port) => {
+	let new_call = (rtp_port, video_port) => {
 		let r = cur;
 		let c = CALL.create({
 			ue_addr: r.env.ue_addr, port_c: r.pair[0], port_s: r.pair[1],
@@ -844,6 +866,12 @@ export function create(o)
 			sec_verify: r.reg.server_raw, rtp_port: rtp_port,
 			t1: r.env.prof?.t1, t2: r.env.prof?.t2, user_agent: r.env.prof?.user_agent,
 			alert_delay: r.env.prof?.alert_delay,
+			// what the LAN side takes (sip_gateway list ue_codec): the codec
+			// the UE answers an incoming call with, before the phone is asked
+			codecs: o.codecs,
+			// ViLTE (ims_modem option video): the ;video tag, and an incoming
+			// call's video answered on the relay's video port
+			video: !!o.video, video_port: video_port,
 			timer: (ms, fn) => uloop.timer(ms, fn),
 			log: (lvl, msg) => log(lvl, 'ue: ' + msg),
 			// over VoWiFi there is no dedicated bearer to wait for
@@ -867,7 +895,10 @@ export function create(o)
 			log('warn', 'ue: an INVITE on a registration being replaced');
 		}
 		let media = o.relay?.alloc();
-		let c = new_call(media?.ims_port ?? 40000);
+		// a video call: its second relay stream before the UE answers it
+		if (o.video && media && CALL.sdp_has_video(inv.body))
+			o.relay.video?.(media);
+		let c = new_call(media?.ims_port ?? 40000, media?.ims_vport);
 		// a diverted call: what the network says about it, for the LAN side
 		let hvals = (name) => map(filter(inv.headers ?? [], (x) => x[0] == name), (x) => x[1]);
 		let inc = { call: c, media: media, number: caller_of(inv),
@@ -913,10 +944,13 @@ export function create(o)
 
 	self.ready = () => self.state == 'registered' || self.state == 'refreshing';
 
+	// whether this line takes video calls (ims_modem option video)
+	self.video = () => !!o.video;
+
 	self.dial = function(number, ev, opts) {
 		if (!cur?.res)
 			return null;
-		let c = new_call(opts?.ims_port ?? 40000);
+		let c = new_call(opts?.ims_port ?? 40000, opts?.ims_vport);
 		c.dial(number, (n, d) => {
 			if (n == 'ended')
 				forget(c);

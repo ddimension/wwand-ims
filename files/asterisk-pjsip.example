@@ -31,8 +31,13 @@ transport=transport-udp
 context=from-wwand-ims            ; incoming calls
 disallow=all
 allow=amrwb                       ; sipd relays the codecs, no transcoding:
-allow=amr                         ; AMR-WB/AMR only
-dtmf_mode=rfc4733
+allow=amr                         ; EVS, AMR-WB, AMR, G.722, G.711 (the network
+                                  ; may refuse the last two on an outgoing call)
+;allow=evs                        ; with an EVS codec module (third party, not in
+                                  ; stock Asterisk); then sip_gateway list ue_codec 'evs'
+;allow=h264                       ; video calls: ims_modem option video '1'
+dtmf_mode=rfc4733                 ; passed 1:1; 'info' works too (sipd turns
+                                  ; it into RFC 4733 events, the only IMS way)
 outbound_auth=wwand_ims_auth      ; sipd challenges INVITEs (407)
 aors=wwand_ims_trunk
 from_domain=192.168.1.1

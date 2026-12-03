@@ -555,4 +555,197 @@ eq(s.call.accept(), false, 'MT preconditions: accept before the 180 is refused (
 ok(filter(s.out, (x) => x.msg.status == 200).length == null && length(filter(s.out, (x) => x.msg.status == 200)) == 0,
 	'MT preconditions: no 200 went out');
 
+// ---- the direction of an SDP, and that the relay keeps it --------------------------
+eq(CALL.sdp_dir(ANSWER), 'sendrecv', 'sdp_dir: none given = sendrecv');
+eq(CALL.sdp_dir(ANSWER + 'a=sendonly\r\n'), 'sendonly', 'sdp_dir: media level');
+eq(CALL.sdp_dir('v=0\r\na=inactive\r\nm=audio 1 RTP/AVP 97\r\n'), 'inactive', 'sdp_dir: session level');
+eq(CALL.sdp_dir('v=0\r\na=inactive\r\nm=audio 1 RTP/AVP 97\r\na=recvonly\r\n'), 'recvonly', 'sdp_dir: media level wins');
+eq(CALL.sdp_dir('v=0\r\nc=IN IP4 0.0.0.0\r\nm=audio 1 RTP/AVP 97\r\n'), 'sendonly', 'sdp_dir: c=0.0.0.0 is a hold');
+eq(CALL.sdp_dir('v=0\r\nm=audio 1 RTP/AVP 97\r\nm=video 2 RTP/AVP 99\r\na=inactive\r\n'), 'sendrecv',
+	'sdp_dir: another m-line\'s direction is not the audio\'s');
+ok(index(CALL.sdp_relay(ANSWER + 'a=sendonly\r\n', UE, 40000, 7), 'a=sendonly') >= 0 &&
+   index(CALL.sdp_relay(ANSWER + 'a=sendonly\r\n', UE, 40000, 7), 'a=sendrecv') < 0, 'sdp_relay: a hold passes through');
+
+// ---- offers inside the confirmed dialog ------------------------------------------------
+let confirmed = (opts) => {
+	let x = setup();
+	x.call.dial('+4915550123456', x.ev, opts);
+	let i = x.out[0];
+	x.call.on_message(resp(i.msg, 200, 'OK', RR, ANSWER));
+	return x;
+};
+
+// ours: a re-INVITE with the B2BUA's session id, 100 stops its retransmissions, the 200 is ACKed
+s = confirmed({ session: 4711, offer: (q, v) => CALL.sdp_offer(UE, 40000, 4711, q, v) });
+let rcb = null;
+ok(s.call.reoffer('INVITE', (sess, ver, q) => CALL.sdp_offer(UE, 40000, sess, q, ver) + 'a=sendonly\r\n', (r) => { rcb = r; }),
+	'reoffer: accepted in a confirmed dialog');
+let rinv = s.last();
+eq([ rinv.msg.method, rinv.msg.uri, SIP.cseq(rinv.msg) ], [ 'INVITE', 'sip:term@[2a01::9]:5060', { seq: 2, method: 'INVITE' } ],
+	'reoffer: a re-INVITE to the remote target, the next CSeq');
+ok(match(rinv.msg.body, /o=wwand-ims 4711 [0-9]+ /) != null && index(SIP.get(rinv.msg, 'to'), 'tag=tt9') >= 0,
+	'reoffer: the B2BUA\'s session id kept, in the dialog');
+eq(s.call.reoffer('INVITE', (a, b, c) => 'x', null), false, 'reoffer: a second one while the first runs is refused');
+s.call.on_message(resp(rinv.msg, 100, 'Trying'));
+let n_r = length(s.out);
+s.clk.advance(4000);
+eq(length(s.out), n_r, 'reoffer: no retransmission after a provisional');
+s.call.on_message(resp(rinv.msg, 200, 'OK', [ [ 'Contact', '<sip:term@[2a01::9]:5070>' ] ], ANSWER + 'a=recvonly\r\n'));
+eq([ s.last().msg.method, SIP.cseq(s.last().msg), rcb?.status ], [ 'ACK', { seq: 2, method: 'ACK' }, 200 ],
+	'reoffer: 200 -> ACK with its CSeq, cb with the response');
+eq(s.call.remote, 'sip:term@[2a01::9]:5070', 'reoffer: the 200\'s Contact refreshes the remote target');
+n_r = length(s.out);
+s.call.on_message(resp(rinv.msg, 200, 'OK', [], ANSWER));
+eq([ length(s.out), s.last().msg.method ], [ n_r + 1, 'ACK' ], 'reoffer: its 2xx again -> the ACK again');
+// a rejected one: ACKed on its branch, cb sees the status
+ok(s.call.reoffer('UPDATE', (a, b, c) => ANSWER, (r) => { rcb = r; }), 'reoffer: an UPDATE');
+let rupd = s.last();
+s.call.on_message(resp(rupd.msg, 488, 'Not Acceptable Here'));
+eq([ rupd.msg.method, rcb.status, s.last().msg.method ], [ 'UPDATE', 488, 'UPDATE' ], 'reoffer: an UPDATE gets no ACK');
+
+// theirs: handed to on_offer, 100 at once, our 200 resent until the ACK
+s = confirmed();
+let got = null;
+s.call.on_offer = (m, body, respond) => { got = { m: m, body: body, respond: respond }; return true; };
+let reinv_in = (cseq, branch, body) => SIP.build('INVITE sip:001010123456789@[' + UE + ']:5064 SIP/2.0', [
+	[ 'Via', 'SIP/2.0/UDP [' + PC + ']:6000;branch=' + branch ], [ 'From', '<tel:+4915550123456>;tag=tt9' ],
+	[ 'To', '<' + IMPU + '>;tag=ft1' ], [ 'Call-ID', 'cid1' ], [ 'CSeq', cseq + ' INVITE' ],
+	[ 'Contact', '<sip:term@[2a01::9]:5080>' ], ...(body ? [ [ 'Content-Type', 'application/sdp' ] ] : []) ], body ?? '');
+s.call.on_message(reinv_in(20, 'z9hG4bKn1', ANSWER + 'a=sendonly\r\n'));
+eq([ got?.m, index(got?.body ?? '', 'a=sendonly') >= 0, s.last().msg.status ], [ 'INVITE', true, 100 ],
+	'their re-INVITE: to on_offer with its SDP, 100 Trying at once');
+s.call.on_message(reinv_in(20, 'z9hG4bKn1', ANSWER));
+eq(s.last().msg.status, 100, 'their re-INVITE again before the answer: the 100 again');
+s.call.on_message(reinv_in(21, 'z9hG4bKn2', ANSWER));
+eq([ s.last().msg.status, SIP.get(s.last().msg, 'retry-after') ], [ 500, '1' ], 'a second one meanwhile: 500 Retry-After');
+got.respond(200, 'OK', (sess, ver, q) => CALL.sdp_offer(UE, 40000, sess, q, ver) + 'a=recvonly\r\n');
+let rre200 = s.last();
+eq([ rre200.msg.status, SIP.cseq(rre200.msg).seq, index(rre200.msg.body, 'a=recvonly') >= 0 ], [ 200, 20, true ],
+	'respond: the 200 with the built SDP');
+eq(s.call.remote, 'sip:term@[2a01::9]:5080', 'their re-INVITE: its Contact refreshes the remote target');
+n_r = length(s.out);
+s.clk.advance(500);
+eq([ length(s.out), s.last().msg.status ], [ n_r + 1, 200 ], 'respond: the 200 is resent until the ACK');
+let ack_re = SIP.build('ACK sip:001010123456789@[' + UE + ']:5064 SIP/2.0', [
+	[ 'Via', 'SIP/2.0/UDP [' + PC + ']:6000;branch=z9hG4bKa1' ], [ 'From', '<tel:+4915550123456>;tag=tt9' ],
+	[ 'To', '<' + IMPU + '>;tag=ft1' ], [ 'Call-ID', 'cid1' ], [ 'CSeq', '20 ACK' ] ], '');
+s.call.on_message(ack_re);
+n_r = length(s.out);
+s.clk.advance(8000);
+eq(length(s.out), n_r, 'respond: the ACK stops the resending');
+// glare: theirs while ours runs -> 491
+ok(s.call.reoffer('INVITE', (a, b, c) => ANSWER, null), 'glare: ours goes out');
+s.call.on_message(reinv_in(22, 'z9hG4bKn3', ANSWER));
+eq(s.last().msg.status, 491, 'glare: theirs meanwhile gets 491 Request Pending');
+// offerless: our offer in the 200, their answer from the ACK
+s = confirmed();
+let ack_body = null;
+s.call.on_offer = (m, body, respond) => {
+	respond(200, 'OK', (sess, ver, q) => CALL.sdp_offer(UE, 40000, sess, q, ver), (b) => { ack_body = b; });
+	return true;
+};
+s.call.on_message(reinv_in(30, 'z9hG4bKo1', null));
+ok(s.last().msg.status == 200 && index(s.last().msg.body, 'AMR-WB') >= 0, 'offerless re-INVITE: our offer in the 200');
+s.call.on_message(replace(replace(ack_re, '20 ACK', '30 ACK'), 'Content-Length: 0', 'Content-Type: application/sdp\r\nContent-Length: ' + length(ANSWER)) + ANSWER);
+eq(ack_body, ANSWER, 'offerless re-INVITE: the answer in the ACK goes to on_ack');
+// without on_offer: answered here, as before
+s = confirmed();
+s.call.on_message(reinv_in(40, 'z9hG4bKp1', ANSWER));
+ok(s.last().msg.status == 200 && index(s.last().msg.body, 'AMR-WB/16000') >= 0, 'no on_offer: answered from the offer here');
+
+// ---- transfer: REFER in the dialog, the NOTIFYs to on_notify ------------------------------
+s = confirmed();
+let rres = null;
+ok(s.call.refer('<tel:+4915550999999>', (r) => { rres = r; }), 'refer: accepted in a confirmed dialog');
+let rf = s.last();
+eq([ rf.msg.method, rf.msg.uri, SIP.get(rf.msg, 'refer-to'), SIP.get(rf.msg, 'referred-by'), SIP.cseq(rf.msg).seq ],
+	[ 'REFER', 'sip:term@[2a01::9]:5060', '<tel:+4915550999999>', '<' + IMPU + '>', 2 ], 'refer: Refer-To, Referred-By, in the dialog');
+s.call.on_message(resp(rf.msg, 202, 'Accepted'));
+eq(rres?.status, 202, 'refer: cb with the 202');
+let notes = [];
+s.call.on_notify = (n) => push(notes, n);
+s.call.on_message(SIP.build('NOTIFY sip:001010123456789@[' + UE + ']:5064 SIP/2.0', [
+	[ 'Via', 'SIP/2.0/UDP [' + PC + ']:6000;branch=z9hG4bKnt1' ], [ 'From', '<tel:+4915550123456>;tag=tt9' ],
+	[ 'To', '<' + IMPU + '>;tag=ft1' ], [ 'Call-ID', 'cid1' ], [ 'CSeq', '50 NOTIFY' ], [ 'Event', 'refer' ],
+	[ 'Subscription-State', 'terminated;reason=noresource' ], [ 'Content-Type', 'message/sipfrag;version=2.0' ] ], 'SIP/2.0 200 OK\r\n'));
+eq([ s.last().msg.status, notes[0]?.event, notes[0]?.state, notes[0]?.body ],
+	[ 200, 'refer', 'terminated;reason=noresource', 'SIP/2.0 200 OK\r\n' ], 'NOTIFY: answered 200 and handed to on_notify');
+let did = s.call.dialog_id();
+eq([ did.call_id, did.local_tag, did.remote_tag, did.remote_uri ], [ 'cid1', 'ft1', 'tt9', 'tel:+4915550123456' ],
+	'dialog_id: an outgoing call\'s ids and target');
+eq(setup().call.refer('<tel:+1>', null), false, 'refer: refused outside a confirmed dialog');
+
+// ---- EVS: answered only when the LAN side takes it, relayed like AMR -------------------
+let EVS_OFFER = join('\r\n', [ 'v=0', 'o=- 1 1 IN IP6 2a01::c', 's=-', 'c=IN IP6 2a01::c', 't=0 0',
+	'm=audio 43672 RTP/AVP 126 104 9 102 8 96 97', 'a=rtpmap:126 EVS/16000/1',
+	'a=fmtp:126 br=5.9-24.4;bw=nb-swb;evs-mode-switch=0;cmr=-1;max-red=0', 'a=rtpmap:104 AMR-WB/16000/1',
+	'a=rtpmap:9 G722/8000', 'a=rtpmap:102 AMR/8000/1', 'a=rtpmap:8 PCMA/8000', 'a=rtpmap:96 telephone-event/16000',
+	'a=rtpmap:97 telephone-event/8000', '' ]);
+ok(match(CALL.sdp_answer(EVS_OFFER, UE, 40000, 9), /m=audio 40000 RTP\/AVP 104 96\r/) != null,
+	'sdp_answer: by default AMR-WB even when EVS comes first');
+let evs_ans = CALL.sdp_answer(EVS_OFFER, UE, 40000, 9, null, 9, [ 'evs', 'amr-wb', 'amr' ]);
+ok(match(evs_ans, /m=audio 40000 RTP\/AVP 126 96\r/) != null && index(evs_ans, 'a=fmtp:126 br=5.9-24.4;bw=nb-swb') >= 0,
+	'sdp_answer: EVS when preferred, its fmtp kept, DTMF at 16 kHz');
+eq(match(CALL.sdp_answer(EVS_OFFER, UE, 40000, 9, null, 9, [ 'amr' ]), /RTP\/AVP ([0-9 ]+)/)[1], '102 97',
+	'sdp_answer: AMR only -> AMR and the 8 kHz DTMF');
+let evs_rel = CALL.sdp_relay(EVS_OFFER, UE, 40000, 9);
+ok(match(evs_rel, /RTP\/AVP 126 104 9 102 8 96 97\r/) != null && index(evs_rel, 'a=rtpmap:9 G722/8000') >= 0 &&
+   index(evs_rel, 'a=rtpmap:8 PCMA/8000') >= 0, 'sdp_relay: EVS, AMR-WB, G.722, AMR, PCMA kept in the offer\'s order');
+ok(match(CALL.sdp_answer(EVS_OFFER, UE, 40000, 9, null, 9, [ 'pcma' ]), /RTP\/AVP 8 97\r/) != null,
+	'sdp_answer: PCMA when the LAN side takes only that, the 8 kHz DTMF with it');
+ok(index(CALL.sdp_relay('v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 5 RTP/AVP 0\r\n', UE, 40000, 9), 'a=rtpmap:0 PCMU/8000') >= 0,
+	'sdp_relay: a static payload type without rtpmap is known by its number');
+ok(CALL.sdp_relay(replace(EVS_OFFER, /RTP\/AVP [0-9 ]+/, 'RTP/AVP 126 96'), UE, 1, 1) != null,
+	'sdp_relay: EVS alone is enough');
+
+// ---- video (ViLTE): mirrored m-lines, H.264 relayed, refused without a video port ------------
+let AV = join('\r\n', [ 'v=0', 'o=- 1 1 IN IP4 10.0.0.2', 's=-', 'c=IN IP4 10.0.0.2', 't=0 0',
+	'm=audio 12000 RTP/AVP 96 101', 'a=rtpmap:96 AMR-WB/16000', 'a=rtpmap:101 telephone-event/16000',
+	'm=video 12002 RTP/AVPF 98 99 100', 'b=AS:640', 'a=rtpmap:98 H264/90000', 'a=fmtp:98 profile-level-id=42e01f;packetization-mode=1',
+	'a=rtpmap:99 VP8/90000', 'a=rtpmap:100 H264/90000', 'a=fmtp:100 profile-level-id=42e01f;packetization-mode=0',
+	'a=rtcp-fb:* nack pli', 'a=rtcp-fb:98 ccm fir', 'a=rtcp-fb:99 goog-remb', 'a=imageattr:98 send [x=640,y=480] recv [x=640,y=480]',
+	'a=framerate:15', 'a=sendrecv', '' ]);
+let avr = CALL.sdp_relay(AV, UE, 40000, 7, null, 7, 40002);
+ok(index(avr, 'm=video 40002 RTP/AVPF 98 100\r\n') >= 0 && index(avr, 'VP8') < 0 && index(avr, 'goog-remb') < 0 &&
+   index(avr, 'a=rtcp-fb:* nack pli') >= 0 && index(avr, 'a=rtcp-fb:98 ccm fir') >= 0 && index(avr, 'a=imageattr:98') >= 0 &&
+   index(avr, 'b=AS:640') >= 0 && index(avr, 'a=framerate:15') >= 0,
+	'sdp_relay video: H.264 kept with fmtp, rtcp-fb, imageattr, bandwidth; VP8 dropped; AVPF kept');
+ok(index(avr, 'm=audio 40000 RTP/AVP 96 101') < index(avr, 'm=video'), 'sdp_relay video: the m-line order kept');
+let avn = CALL.sdp_relay(AV, UE, 40000, 7, null, 7, null);
+ok(index(avn, 'm=video 0 RTP/AVPF 98\r\n') >= 0 && index(avn, 'H264') < 0, 'sdp_relay without a video port: the video m-line refused in place');
+let ava = CALL.sdp_answer(AV, UE, 40000, 7, null, 7, null, 40002);
+ok(index(ava, 'm=video 40002 RTP/AVPF 98\r\n') >= 0 && index(ava, 'a=rtpmap:100') < 0, 'sdp_answer video: one H.264 payload type answered');
+ok(index(CALL.sdp_answer(AV, UE, 40000, 7), 'm=video 0 RTP/AVPF 98') >= 0, 'sdp_answer without a video port: video refused, m-line kept');
+eq([ CALL.sdp_media(AV, 'video'), CALL.sdp_media(avn, 'video'), CALL.sdp_has_video(AV), CALL.sdp_has_video(avn) ],
+	[ { address: '10.0.0.2', port: 12002 }, null, true, false ], 'sdp_media/sdp_has_video: video, a refused one is none');
+let s_v = setup();
+s_v.call = CALL.create({ ue_addr: UE, port_c: 5062, port_s: 5064, pcscf: { addr: PC, port_s: 6000, port_c: 32838 }, route: [],
+	impu: IMPU, contact_user: 'x', imei_urn: 'urn:gsma:imei:1', sec_verify: 'x', rtp_port: 40000, timer: s_v.clk.timer,
+	video: true, send: (buf) => push(s_v.out, { msg: SIP.parse(buf) }) });
+s_v.call.dial('+4915550123456', null);
+ok(match(SIP.get(s_v.out[0].msg, 'contact'), /;video$/) != null, 'video on: the Contact carries ;video');
+
+// preconditions: the bearer wait is told whether the call has video
+let qw = [];
+let mk_q = () => CALL.create({ ue_addr: UE, port_c: 5062, port_s: 5064, pcscf: { addr: PC, port_s: 6000, port_c: 32838 },
+	route: [], impu: IMPU, contact_user: 'x', imei_urn: 'urn:gsma:imei:1', sec_verify: 'x', rtp_port: 40000,
+	timer: setup().clk.timer, qos_wait: (cb, what) => push(qw, what?.video), send: () => null });
+mk_q().dial('+4915550123456', null);
+mk_q().dial('+4915550123456', null, { offer: (q, v) => CALL.sdp_relay(AV, UE, 40000, 7, q, v, 40002) });
+eq(qw, [ false, true ], 'qos_wait: video only for a call that offers it (QCI 2 too)');
+
+// ---- review fixes: answer direction, hold scoped to audio, the ACK to the refreshed target -----
+ok(index(CALL.sdp_answer(ANSWER + 'a=sendonly\r\n', UE, 40000, 9), 'a=recvonly') >= 0,
+	'sdp_answer: a sendonly offer is answered recvonly (RFC 3264 6.1)');
+let avi = CALL.sdp_answer(replace(AV, 'a=framerate:15\r\na=sendrecv', 'a=framerate:15\r\na=inactive'), UE, 40000, 9, null, 9, null, 40002);
+ok(index(avi, 'a=inactive') > index(avi, 'm=video') &&
+   index(CALL.sdp_answer(replace(AV, 'm=video 12002 RTP/AVPF 98 99 100\r\n', 'm=video 12002 RTP/AVPF 98 99 100\r\na=recvonly\r\n'),
+	UE, 40000, 9, null, 9, null, 40002), 'a=sendonly') >= 0, 'sdp_answer video: its direction reversed too');
+eq(CALL.sdp_dir('v=0\r\nm=audio 1 RTP/AVP 97\r\nc=IN IP4 1.2.3.4\r\nm=video 2 RTP/AVP 99\r\nc=IN IP4 0.0.0.0\r\n'), 'sendrecv',
+	'sdp_dir: c=0.0.0.0 on the video m-line is no audio hold');
+s = confirmed();
+s.call.reoffer('INVITE', (a, b, c) => ANSWER, null);
+s.call.on_message(resp(s.last().msg, 200, 'OK', [ [ 'Contact', '<sip:moved@[2a01::7]:5090>' ] ], ANSWER));
+eq(s.last().msg.uri, 'sip:moved@[2a01::7]:5090', 'reoffer: the ACK goes to the target the 2xx names');
+
 done();

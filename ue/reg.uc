@@ -199,7 +199,7 @@ export function create(o)
 		let inst = imei_urn(o.imei) ?? o.instance;
 		let contact = sprintf('<sip:%s@%s>;expires=%d%s;+g.3gpp.icsi-ref=%s%s',
 			o.imsi ?? split(ids.impi, '@')[0], hostport(o.ue_addr, o.port_s), expires,
-			inst ? ';+sip.instance=' + q('<' + inst + '>') : '', q(MMTEL), o.smsip ? ';+g.3gpp.smsip' : '');
+			inst ? ';+sip.instance=' + q('<' + inst + '>') : '', q(MMTEL), (o.smsip ? ';+g.3gpp.smsip' : '') + (o.video ? ';video' : ''));
 
 		self.cseq++;
 

@@ -18,7 +18,14 @@ function world()
 		create: (fam, kind) => {
 			let s = { fam: fam, q: [], out: [], closed: false, opts: [] };
 			s.setopt = (l, o, v) => { push(s.opts, [ l, o, v ]); return true; };
-			s.bind = (a) => { s.addr = a; return true; };
+			// as the kernel does: a port in use is refused (EADDRINUSE)
+			s.bind = (a) => {
+				for (let o in w.socks)
+					if (o !== s && !o.closed && o.addr?.address == a.address && o.addr?.port == a.port)
+						return false;
+				s.addr = a;
+				return true;
+			};
 			s.close = () => { s.closed = true; };
 			s.send = (data, flags, dst) => { push(s.out, { data: data, dst: dst }); return true; };
 			s.recvmsg = () => shift(s.q);
@@ -156,5 +163,118 @@ c.r.stop(c.m);
 w.advance(60000);
 eq(c.dead, [], 'a stopped call is not reported');
 ok(c.m.lan.rtp.closed && c.m.ims.rtcp.closed, 'stop closes the sockets');
+
+// ---- hold ---------------------------------------------------------------------------------
+
+// held: silence on either side is what the SDP asked for; resumed: counted from then
+w = world();
+c = call(w, { rtp_timeout: 10 });
+c.r.watch(c.m, (side, kind) => push(c.dead, [ side, kind, w.now ]));
+w.advance(2000);
+c.r.hold(c.m, true);
+w.advance(60000);
+eq(c.dead, [], 'held: 60 s without RTP from either side is not a dead call');
+c.r.hold(c.m, false);
+w.advance(9000);
+eq(c.dead, [], 'resumed: the silence counts from the resume');
+w.advance(1000);
+eq(c.dead, [ [ 'lan', 'rtp', 72000 ] ], 'resumed: and is reported after the limit');
+
+// the keepalive: until the LAN side sends, and again into its gaps while held
+w = world();
+let r = RELAY.create({ socket: w.socket, uloop: w.uloop, lan_ip: LAN, ims_ip: () => IMS, vrf: 'ims', now: () => w.now, log: () => null });
+let m = r.alloc();
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 96, ims_rate: 16000 });
+w.advance(200);
+let ka0 = r.stats(m).ka;
+ok(ka0 > 0 && ord(m.ims.rtp.out[0].data, 1) == 96, 'keepalive: NO_DATA frames on the AMR payload type before the LAN side sends');
+w.rx(m.lan.rtp, PHONE, 'v1');
+w.advance(1000);
+let ka1 = r.stats(m).ka;
+ok(ka1 <= ka0 + 1, 'keepalive: stops once the LAN side sends');
+r.hold(m, true);
+w.advance(1000);
+ok(r.stats(m).ka > ka1, 'keepalive: back while held and the LAN side is quiet');
+r.update(m, { ims_pt: 104, ims_rate: 16000 });
+w.advance(200);
+eq(ord(m.ims.rtp.out[length(m.ims.rtp.out) - 1].data, 1), 104, 'keepalive: a later SDP\'s payload type is used');
+r.hold(m, false);
+let ka2 = r.stats(m).ka;
+w.advance(1000);
+ok(r.stats(m).ka <= ka2 + 1, 'keepalive: stops again on the resume');
+r.stop(m);
+
+// EVS: the keepalive is one header-full ToC byte, NO_DATA (0x0f)
+w = world();
+r = RELAY.create({ socket: w.socket, uloop: w.uloop, lan_ip: LAN, ims_ip: () => IMS, vrf: 'ims', now: () => w.now, log: () => null });
+m = r.alloc();
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 126, ims_rate: 16000, ims_evs: true });
+w.advance(100);
+let kp = m.ims.rtp.out[0].data;
+eq([ length(kp), ord(kp, 1), ord(kp, 12) ], [ 13, 126, 0x0f ], 'keepalive EVS: RTP header + one ToC byte NO_DATA on pt 126');
+r.stop(m);
+
+// ---- DTMF from SIP INFO: RFC 4733 events inside the phone's stream ------------------------
+let rtp = (seq, ts, pt) => chr(0x80, pt ?? 96, (seq >> 8) & 255, seq & 255, (ts >> 24) & 255, (ts >> 16) & 255,
+	(ts >> 8) & 255, ts & 255, 1, 2, 3, 4) + 'voice';
+let seq_of = (d) => (ord(d, 2) << 8) | ord(d, 3);
+w = world();
+r = RELAY.create({ socket: w.socket, uloop: w.uloop, lan_ip: LAN, ims_ip: () => IMS, vrf: 'ims', now: () => w.now, log: () => null });
+m = r.alloc();
+eq(r.dtmf(m, 5, 100), false, 'dtmf: nothing before a telephone-event is known');
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 96, ims_rate: 16000, ims_dtmf_pt: 100, ims_dtmf_rate: 16000 });
+w.rx(m.lan.rtp, PHONE, rtp(1000, 160000));
+m.ims.rtp.out = [];
+ok(r.dtmf(m, 11, 100), 'dtmf: # accepted');
+r.dtmf(m, 1, 60);
+w.rx(m.lan.rtp, PHONE, rtp(1001, 160320));
+w.advance(1000);
+w.rx(m.lan.rtp, PHONE, rtp(1002, 160000 + 60 * 320));
+let ev = filter(m.ims.rtp.out, (x) => (ord(x.data, 1) & 0x7f) == 100);
+let vo = filter(m.ims.rtp.out, (x) => (ord(x.data, 1) & 0x7f) == 96);
+eq([ ord(ev[0].data, 1) & 0x80, ord(ev[0].data, 12), seq_of(ev[0].data), substr(ev[0].data, 8, 4) ],
+	[ 0x80, 11, 1001, chr(1, 2, 3, 4) ], 'dtmf: the first event packet: marker, event 11, next seq, the phone\'s SSRC');
+let ends11 = filter(ev, (x) => ord(x.data, 12) == 11 && (ord(x.data, 13) & 0x80));
+eq([ length(ends11), (ord(ends11[0].data, 14) << 8) | ord(ends11[0].data, 15) ], [ 3, 1600 ],
+	'dtmf: the end three times, duration 100 ms at 16 kHz');
+ok(length(filter(ev, (x) => ord(x.data, 12) == 1)) > 0, 'dtmf: the second digit followed the first');
+eq([ length(vo), seq_of(vo[0].data), (ord(vo[0].data, 4) << 24 | ord(vo[0].data, 5) << 16 | ord(vo[0].data, 6) << 8 | ord(vo[0].data, 7)) ],
+	[ 1, seq_of(ev[length(ev) - 1].data) + 1, 160000 + 60 * 320 ],
+	'dtmf: the phone\'s audio during the events is dropped; after them it follows the last event\'s number');
+let all_seq = map(m.ims.rtp.out, (x) => seq_of(x.data));
+w.rx(m.lan.rtp, PHONE, rtp(1003, 160000 + 61 * 320));
+let after = seq_of(m.ims.rtp.out[length(m.ims.rtp.out) - 1].data);
+eq(after, all_seq[length(all_seq) - 1] + 1, 'dtmf: the phone\'s next packet continues the numbering gaplessly');
+r.stop(m);
+
+// ---- video: a second stream, 1:1, connected with the audio or later ------------------------
+w = world();
+r = RELAY.create({ socket: w.socket, uloop: w.uloop, lan_ip: LAN, ims_ip: () => IMS, vrf: 'ims', now: () => w.now, log: () => null });
+m = r.alloc();
+ok(r.video(m) && m.lan_vport == 40002 && m.ims_vport == 40002, 'video: the next port pair on both sides');
+let VPH = { address: PHONE.address, port: 30002 }, VMG = { address: MGW.address, port: 21002 };
+r.connect(m, { lan: PHONE, ims: MGW, lan_v: VPH, ims_v: VMG });
+w.rx(m.vlan.rtp, VPH, 'frame');
+w.rx(m.vims.rtcp, { address: VMG.address, port: VMG.port + 1 }, 'pli');
+eq([ m.vims.rtp.out, m.vlan.rtcp.out ], [ [ { data: 'frame', dst: VMG } ], [ { data: 'pli', dst: { address: PHONE.address, port: 30003 } } ] ],
+	'video: RTP up, RTCP feedback down, unchanged');
+eq([ r.stats(m).vup, r.stats(m).vdown ], [ 1, 1 ], 'video: counted apart from the audio');
+r.stop(m);
+ok(m.vlan.rtp.closed && m.vims.rtcp.closed, 'video: stop closes its sockets too');
+
+// G.711: 20 ms of silence as keepalive; G.722: none (no constant silence code)
+w = world();
+r = RELAY.create({ socket: w.socket, uloop: w.uloop, lan_ip: LAN, ims_ip: () => IMS, vrf: 'ims', now: () => w.now, log: () => null });
+m = r.alloc();
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 8, ims_rate: 8000, ims_codec: 'PCMA' });
+w.advance(100);
+kp = m.ims.rtp.out[0].data;
+eq([ length(kp), ord(kp, 1), ord(kp, 12), ord(kp, 171) ], [ 172, 8, 0xd5, 0xd5 ], 'keepalive PCMA: 160 bytes of A-law silence');
+r.stop(m);
+m = r.alloc();
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 9, ims_rate: 8000, ims_codec: 'G722' });
+w.advance(200);
+eq(length(m.ims.rtp.out), 0, 'keepalive G.722: none');
+r.stop(m);
 
 done();
