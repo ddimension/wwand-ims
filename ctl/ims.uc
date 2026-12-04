@@ -851,16 +851,21 @@ const UE_DRIVER = '/usr/share/wwand-ims/ims-register.uc';
 const UE_LIB    = '/usr/share/wwand-ims';
 
 // the sipd ims_modem section: iface / vrf / apn / mnc_len defaults
-function ims_modem_cfg()
+// the ims_modem section of `modem`, else the first one (a single-modem
+// config usually names no modem there)
+function ims_modem_cfg(modem)
 {
-	let c = {};
+	let pick = null, first = null;
 	try {
 		require('uci').cursor().foreach('wwand_ims', 'ims_modem', (x) => {
-			c.iface ??= x.ims_iface; c.vrf ??= x.vrf; c.apn ??= x.ims_apn;
-			c.mnc_len ??= x.mnc_len; c.modem ??= x.modem;
+			first ??= x;
+			if (modem != null && x.modem == modem)
+				pick ??= x;
 		});
 	} catch (e) {}
-	return c;
+	let x = pick ?? first ?? {};
+	return { iface: x.ims_iface, vrf: x.vrf, apn: x.ims_apn, mnc_len: x.mnc_len,
+	         modem: x.modem, pcscf: x.pcscf };
 }
 
 // the P-CSCF from wwand's QMI (status contexts.<iface>.ipv6/ipv4.pcscf: QMI WDS
@@ -874,6 +879,39 @@ function discover_pcscf(st, iface)
 			if (type(a) == 'string')
 				return v6_short(a);
 	return null;
+}
+
+// The configured P-CSCF (ims_modem option pcscf, a string or a list, the
+// same option sipd's line uses: sipd.uc LINE.create pcscf). A modem whose PDN names none needs it — MBIM carries no
+// P-CSCF at all, so on the HP EliteBook's T99W175 the call had to be given
+// --pcscf by hand although the config already said where to go.
+// Taken as written, as sipd's line takes it (line_ue.uc, `fixed`): the first
+// entry, an IPv6 address without the brackets a config may carry.
+function cfg_pcscf(v)
+{
+	let a = (type(v) == 'array') ? v[0] : v;
+	if (type(a) != 'string' || trim(a) == '')
+		return null;
+	a = trim(a);
+	let b = match(a, /^\[(.*)\]$/);
+	return b ? b[1] : a;
+}
+
+// Whether procd runs sipd (service list of wwand-ims-sipd); null when procd
+// could not be asked, which the caller treats as "maybe" and refuses. The test call
+// registers on its own, from the IMS PDN's address and the same ports
+// 5062/5064 sipd holds its registration on; the network answers that second
+// REGISTER with a new security negotiation, and sipd's IPsec no longer
+// matches the P-CSCF's: its next call was refused with 500 (HP EliteBook,
+// 2026-12-04, a restart of sipd brought it back). So no test call beside it.
+function sipd_running(svc)
+{
+	if (type(svc) != 'object')
+		return null;
+	for (let name, i in svc?.['wwand-ims-sipd']?.instances ?? {})
+		if (i?.running)
+			return true;
+	return false;
 }
 
 function cmd_call(ctx, modem, m, st, args)
@@ -904,12 +942,24 @@ function cmd_call(ctx, modem, m, st, args)
 	if (!fs.stat(UE_DRIVER))
 		die(sprintf('%s not installed (it ships with wwand-ims)', UE_DRIVER));
 
-	let cfg = ims_modem_cfg();
+	let svc = null;
+	try {
+		bus ??= require('ubus').connect();
+		svc = bus?.call('service', 'list', { name: 'wwand-ims-sipd' });
+	} catch (e) {}
+	let running = sipd_running(svc);
+	if (running == null)
+		die('cannot ask procd whether sipd runs (ubus service list); a test call beside it would break its registration');
+	if (running)
+		die('sipd is running and holds the IMS registration on the same ports: a second one breaks it. ' +
+		    'Call through sipd from a LAN extension, or stop it first (/etc/init.d/wwand-ims-sipd stop) and start it again after');
+
+	let cfg = ims_modem_cfg(modem);
 	let iface = o.iface ?? cfg.iface ?? 'wwims';
 	let vrf   = o.vrf ?? cfg.vrf;
-	let pcscf = o.pcscf ?? discover_pcscf(st, iface);
+	let pcscf = o.pcscf ?? cfg_pcscf(cfg.pcscf) ?? discover_pcscf(st, iface);
 	if (!pcscf)
-		die(sprintf('no P-CSCF over QMI for %s (is it up? `ifup %s`; needs a wwand with the WDS 0x2E decode); or pass --pcscf ADDR', iface, iface));
+		die(sprintf('no P-CSCF for %s: none configured (ims_modem option pcscf) and none over QMI (is it up? `ifup %s`; needs a wwand with the WDS 0x2E decode); or pass --pcscf ADDR', iface, iface));
 	let mnc = o.mnc_len ?? (cfg.mnc_len ? +cfg.mnc_len : null);
 
 	let argv = [ 'ucode', '-L', UE_LIB, '-L', '/usr/lib/ucode/*.so', UE_DRIVER,
@@ -986,7 +1036,7 @@ return {
 		'ims [modem] fix [--no-reset]           VoLTE FGIs on, the modem\'s own IMS off (Quectel)',
 		'ims [modem] setup [--apply] [--force] [--vowifi|--no-vowifi] [--mbn FILE]  IMS PDN (+ VoWiFi, its ePDG settings from the carrier config) + VRF + firewall + sipd line from the MBN; run again it adds what is missing',
 		'ims [modem] mbn [list|patch|upload]    the VoLTE FGIs into the carrier MBN, load it (new or --replace)',
-		'ims [modem] call <number> [--no-echo]  one test VoLTE call from the router UE (--talk/--ring/--hold S)',
+		'ims [modem] call <number> [--no-echo]  one test VoLTE call from the router UE (--talk/--ring/--hold S; not while sipd runs)',
 	],
 
 	run: (ctx, args) => cmd_ims(ctx, args),
@@ -995,6 +1045,7 @@ return {
 	_t: {
 		fgi_parse: fgi_parse, fgi_plan: fgi_plan, qcfg_ims: qcfg_ims, cgdcont_parse: cgdcont_parse,
 		ims_profile: ims_profile, pdp_option: pdp_option, setup_sections: setup_sections,
+		cfg_pcscf: cfg_pcscf, sipd_running: sipd_running,
 		section_plan: section_plan, num_list: num_list, fgi_merge: fgi_merge,
 		iwlan_parse: (x) => iwlan_lib().parse(x), iwlan_options: (x) => iwlan_lib().options(x),
 		iwlan_read: (c, m, o) => iwlan_lib().read(c, m, o),

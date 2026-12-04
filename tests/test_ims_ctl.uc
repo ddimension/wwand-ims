@@ -187,4 +187,17 @@ eq(LINE.pcscf_from_status({ ipv4: { pcscf: [ '10.1.2.3' ] }, ipv6: { pcscf: [ '2
 eq(LINE.pcscf_from_status({ ipv6: { pcscf: null }, ipv4: null }), [], 'pcscf_from_status: none reported');
 eq(LINE.pcscf_from_status(null), [], 'pcscf_from_status: no context');
 
+// --- the test call: the configured P-CSCF, and never beside a running sipd ----
+eq(T.cfg_pcscf('46.108.162.35'), '46.108.162.35', 'call: a configured IPv4 P-CSCF');
+eq(T.cfg_pcscf([ '2001:db8::5', '192.0.2.1' ]), '2001:db8::5', 'call: the first entry of a list, as sipd takes it');
+eq(T.cfg_pcscf('[2001:db8::5]'), '2001:db8::5', 'call: an IPv6 address without its brackets');
+eq(T.cfg_pcscf('  '), null, 'call: an empty option is none');
+eq(T.cfg_pcscf(null), null, 'call: none configured');
+ok(T.sipd_running({ 'wwand-ims-sipd': { instances: { sipd: { running: true, pid: 4711 } } } }),
+	'call: procd runs sipd -> refused');
+ok(!T.sipd_running({ 'wwand-ims-sipd': { instances: { sipd: { running: false } } } }),
+	'call: a stopped instance is not running');
+ok(!T.sipd_running({}), 'call: sipd not known to procd');
+eq(T.sipd_running(null), null, 'call: no answer from procd -> unknown, which the call refuses');
+
 done();

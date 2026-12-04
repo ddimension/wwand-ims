@@ -15,7 +15,12 @@ Chateau, Vodafone, 2026-11-15): a full VoLTE MO call with two-way AMR-WB audio,
 from the production apk. The router is its own IMS UE — it registers over the
 modem's IMS PDN (IMS-AKA through the card, sec-agree ESP, SIP), the modem's own
 IMS is switched off, and sipd relays RTP to the LAN. `wwandctl status` shows the
-registration; `wwandctl ims call <number>` places a test call.
+registration; `wwandctl ims call <number>` places a test call. That call is
+its own UE: it registers from the same address and ports as sipd, which breaks
+sipd's registration, so it refuses to run while sipd runs (call through sipd
+from a LAN extension instead, or stop sipd for the test). Its P-CSCF is
+`--pcscf`, else `option pcscf` of the `ims_modem` section, else the one wwand
+read over QMI — on an MBIM modem, which carries none, the configured one.
 
 Since 2026-11-21 also on the NR7101 (RG502Q): **VoWiFi** — the same UE
 through an IKEv2/EAP-AKA tunnel to the operator's ePDG over the fixed-line
