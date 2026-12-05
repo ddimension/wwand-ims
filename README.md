@@ -51,6 +51,12 @@ before the UE answers it, so the network forwards it (voicemail); video
 calls (ViLTE, `ims_modem option video`, waiting for the QCI 2 bearer).
 `docs/design.md` section 5.13.
 
+**The LAN side is plain SIP** (no TLS): phones authenticate with Digest
+`qop=auth` (replays and a digest for another URI are refused), requests
+inside a call are taken only from the phone's address. Keep the phone on a
+segment you trust — a shared WLAN shows its calls to every client there.
+`docs/design.md` section 5.14.
+
 ## The idea in one paragraph
 
 The router does the parts a plain SIP phone and a bare modem cannot: it gives

@@ -181,6 +181,7 @@ if (!tcp || !tcp.bind({ address: listen_ip, port: port }) || !tcp.listen(16)) {
 	exit(1);
 }
 let conns = {}, next_conn = 0;
+const TCP_MAX_CONNS = 32;
 
 let send = (text, addr) => {
 	trace?.('lan ->', sprintf('%s %s:%d', addr.transport ?? 'UDP', addr.address, addr.port), text);
@@ -764,32 +765,42 @@ uloop.handle(tcp.fileno(), () => {
 	if (!cs)
 		return;
 
+	// a bound on open connections: each holds a socket and up to 64 kB, and
+	// a phone needs one (a PBX a few), while nothing else on the LAN stops a
+	// host from opening them until sipd runs out of descriptors
+	if (length(keys(conns)) >= TCP_MAX_CONNS) {
+		log('warn', sprintf('sipd: TCP connection from %s:%d refused: %d open', peer.address, peer.port, TCP_MAX_CONNS));
+		cs.close();
+		return;
+	}
+
 	let id = ++next_conn;
 	let c = { sock: cs, buf: '', addr: { address: peer.address, port: peer.port, transport: 'TCP', conn: id } };
 
 	conns[sprintf('%d', id)] = c;
 	log('info', sprintf('sipd: TCP connection %d from %s:%d', id, peer.address, peer.port));
 
+	// one way out for every end of a connection: the handle and the conns
+	// entry go with the socket. An overflow used to close only the socket,
+	// so the entry stayed, a send to it failed and each such peer leaked one
+	let drop = (why) => {
+		log(why ? 'warn' : 'info', sprintf('sipd: TCP connection %d %s', id, why ?? 'closed'));
+		c.h.delete();
+		cs.close();
+		delete conns[sprintf('%d', id)];
+	};
+
 	c.h = uloop.handle(cs.fileno(), () => {
 		let d = cs.recv(65535, socket.MSG_DONTWAIT);
 
 		if (d == null && socket.error(true) == 11)	// EAGAIN
 			return;
-		if (!d) {
-			log('info', sprintf('sipd: TCP connection %d closed', id));
-			c.h.delete();
-			cs.close();
-			delete conns[sprintf('%d', id)];
-			return;
-		}
+		if (!d)
+			return drop();
 		c.buf += d;
-		if (length(c.buf) > 65536) {
-			log('warn', sprintf('sipd: TCP connection %d: no message end in 64 kB, closing', id));
-			c.buf = '';
-			cs.close();
-		}
-		else
-			tcp_frames(c);
+		if (length(c.buf) > 65536)
+			return drop('has no message end in 64 kB, closing');
+		tcp_frames(c);
 	}, uloop.ULOOP_READ);
 }, uloop.ULOOP_READ);
 

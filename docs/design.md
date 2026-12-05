@@ -623,6 +623,31 @@ is in `ue/call.uc` (the IMS leg), `sipd/core.uc` (between the legs) and
   table 6.1.7, `line_ue.uc` `qci_missing`); after 10 s it goes on and logs
   what was missing.
 
+### 5.14 What guards the LAN side (2026-12-05, host tests)
+
+sipd's SIP is plain text on the LAN, UDP and TCP 5060. What a phone has to
+prove, and what it cannot:
+
+- **REGISTER and a new INVITE** need Digest with `qop=auth` (RFC 2617; RFC
+  3261 22.4). The digest-uri must be the request's own URI: the number
+  dialled comes from the Request-URI, and a digest that covers some other
+  URI proved nothing about it. Under one nonce the count (`nc`) must rise
+  with every request, so a header seen on the wire cannot be sent again;
+  the RFC 2069 form without `qop` has no count and is refused. A right
+  digest under a nonce sipd no longer holds (300 s, a restart, the table's
+  bound of 256) gets `stale=true`: the phone retries without asking for
+  the password. Until 2026-12-05 none of this was checked, and one
+  captured INVITE header placed calls to any number for five minutes.
+- **Requests inside a call** (BYE, CANCEL, INFO, UPDATE, a re-INVITE,
+  REFER) carry no digest, by the RFC; sipd takes them only from the
+  phone's address (over TCP: its connection). That keeps out hosts that do
+  not try, not one that forges a UDP source. A REFER that gets through
+  makes the network call an E.164 number of the sender's choosing.
+- So the phone belongs on a segment only it and the router share, or the
+  LAN is trusted. sipd has no TLS; a phone on a shared WLAN shows its calls
+  to every client there.
+- TCP: at most 32 connections, 64 kB of an unfinished message each.
+
 ## 6. Test device
 
 The Chateau, with two modems. Until 2026-11-19 the RG650E (newest firmware

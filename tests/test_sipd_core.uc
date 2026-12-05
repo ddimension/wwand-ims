@@ -51,15 +51,17 @@ let fire_timers = () => {
 };
 
 // Digest answer to a challenge, the way a phone computes it
-let authorize = (chal, method, uri, user, pass) => {
+// (nc: the nonce count, 1 when not given; a phone counts up under one nonce)
+let authorize = (chal, method, uri, user, pass, nc) => {
 	let realm = S.param(', ' + replace(chal, /^Digest /, ';'), 'realm');
 	let nonce = match(chal, /nonce="([^"]*)"/)[1];
+	let ncs = sprintf('%08x', nc ?? 1);
 	let ha1 = S.md5(sprintf('%s:%s:%s', user, realm, pass));
 	let ha2 = S.md5(sprintf('%s:%s', method, uri));
-	let resp = S.md5(sprintf('%s:%s:00000001:abcd:auth:%s', ha1, nonce, ha2));
+	let resp = S.md5(sprintf('%s:%s:%s:abcd:auth:%s', ha1, nonce, ncs, ha2));
 
-	return sprintf('Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", qop=auth, nc=00000001, cnonce="abcd"',
-		user, realm, nonce, uri, resp);
+	return sprintf('Digest username="%s", realm="%s", nonce="%s", uri="%s", response="%s", qop=auth, nc=%s, cnonce="abcd"',
+		user, realm, nonce, uri, resp, ncs);
 };
 
 let core = CORE.create(env);
@@ -98,15 +100,49 @@ eq(reg_logs('info'), 1, 'register: a new binding is said at info');
 // ddimension/wwand-ims#1)
 logs = [];
 clock += 30;
-core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 4), PHONE);
+core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret', 2), 4), PHONE);
 eq(last().status, 200, 'register: a refresh is accepted');
 eq([ reg_logs('info'), reg_logs('debug') ], [ 0, 1 ], 'register: ...and logged at debug only');
 
 // one that comes back after its binding ran out is news again
 logs = [];
 clock += 700;
-core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 5), PHONE);
+core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret', 3), 5), PHONE);
+eq([ last().status, match(S.get(last(), 'www-authenticate') ?? '', /, stale=true$/) != null ], [ 401, true ],
+	'register: a right digest under an expired nonce -> challenged with stale=true');
+chal = S.get(last(), 'www-authenticate');
+core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 6), PHONE);
 eq(reg_logs('info'), 1, 'register: a binding renewed after it expired is said at info');
+
+// replay protection: a header sent again, one written for another URI, one
+// without qop (the RFC 2069 form has no count) — all refused, not stale
+{
+	let a2 = authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret', 2);
+	core.on_packet(register(a2, 7), PHONE);
+	eq(last().status, 200, 'auth: the next count under the nonce is accepted');
+	core.on_packet(register(a2, 8), PHONE);
+	eq([ last().status, match(S.get(last(), 'www-authenticate') ?? '', /stale/) ], [ 401, null ],
+		'auth: the same count again is a replay -> challenged, not stale');
+	ok(length(filter(logs, (l) => index(l[1], 'refused as a replay') >= 0)) >= 1, 'auth: the replay is logged');
+	core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.99', '100', 'secret', 9), 9), PHONE);
+	eq(last().status, 401, 'auth: a digest for another URI than the request\'s is refused');
+	let noqop = replace(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret', 10), /, qop=auth, nc=[0-9a-f]+, cnonce="abcd"/, '');
+	core.on_packet(register(noqop, 10), PHONE);
+	eq(last().status, 401, 'auth: a digest without qop (RFC 2069, no count) is refused');
+}
+
+// the nonce table is bounded: a flood of unauthenticated requests costs at
+// most NONCE_MAX entries, the oldest go first
+{
+	for (let i = 0; i < 300; i++)
+		core.on_packet(register(null, 100 + i), PHONE);
+	let fresh = S.get(last(), 'www-authenticate');
+	core.on_packet(register(authorize(fresh, 'REGISTER', 'sip:192.168.1.1', '100', 'secret'), 400), PHONE);
+	eq(last().status, 200, 'nonces: after a flood the newest nonce still works');
+	core.on_packet(register(authorize(chal, 'REGISTER', 'sip:192.168.1.1', '100', 'secret', 11), 401), PHONE);
+	ok(last().status == 401 && match(S.get(last(), 'www-authenticate') ?? '', /stale=true/) != null,
+		'nonces: an old one pushed out by the flood -> stale, the phone retries without a prompt');
+}
 
 // ---- outgoing call: ringing, answer, ACK, BYE ----------------------------------------
 
@@ -168,6 +204,12 @@ before = length(sent);
 core.on_call_event({ modem: 'wwmodem0', calls: [ { id: 1, state: 'conversation', direction: 'mo', mode: 'wlan' } ] });
 eq(length(sent), before, 'handover to WLAN: no message to the phone');
 ok(core.call() != null, 'handover to WLAN: the call stays up');
+
+// a BYE with the call's Call-ID from another host on the LAN: refused, the
+// call stays (in-dialog requests carry no digest; the Call-ID was enough)
+core.on_packet(ack('BYE', 3), { address: '192.168.1.66', port: 5062 });
+eq(last().status, 403, 'BYE from another host: 403');
+ok(core.call() != null, 'BYE from another host: the call stays');
 
 core.on_packet(ack('BYE', 3), PHONE);
 eq(last().status, 200, 'phone BYE: 200 OK');

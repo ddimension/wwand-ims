@@ -36,6 +36,7 @@ let S = require('sipd_sip');
 
 const T1 = 500, T2 = 4000, TIMER_B = 64 * T1;	// RFC 3261 17.1.1.1/17.1.2.2
 const NONCE_TTL = 300;
+const NONCE_MAX = 256;
 const HISTORY = 10;
 
 function create(env)
@@ -45,7 +46,7 @@ function create(env)
 	let U = { sdp_relay: env.sdp?.relay, sdp_media: env.sdp?.media, sdp_dir: env.sdp?.dir ?? (() => 'sendrecv'),
 	          tel: env.sdp?.tel ?? (() => null), has_video: env.sdp?.has_video ?? (() => false) };
 	let bindings = {};		// user -> { contact, addr, expires }
-	let nonces = {};		// nonce -> issued at
+	let nonces = {};		// nonce -> { at, nc } (new_nonce)
 	// the calls, by the Call-ID of their leg to the phone. Two over the UE
 	// line: one up and one held or waiting is what call waiting and a
 	// consultation call before a transfer need; a third would need a
@@ -78,30 +79,86 @@ function create(env)
 	                          transport: from.transport ?? 'UDP', conn: from.conn });
 	let tp = (addr) => addr?.transport ?? 'UDP';
 
+	// A request inside a call is taken only from the phone the call is with:
+	// its address, and over TCP its connection. In-dialog requests carry no
+	// digest (RFC 3261 22.1), so the Call-ID was all a BYE, CANCEL, INFO,
+	// UPDATE or re-INVITE needed, from any host on the LAN — enough to end a
+	// call, or move its media somewhere else. The address is no proof (UDP
+	// sources can be forged on a LAN), but it keeps out every host that does
+	// not bother; REFER has checked it from the start.
+	let from_phone = (c, from) => c?.addr != null && from?.address == c.addr.address &&
+		(tp(c.addr) != 'TCP' || from?.conn == c.addr.conn);
+	let not_phone = (req, from) => send(S.response(req, 403, 'Forbidden', { headers: [
+		[ 'Warning', '399 wwand-ims "not from the phone this call is with"' ] ] }), source(from));
+
 	// ---- authentication -----------------------------------------------------
 
+	// nonce -> { at, nc }: when it was issued and the highest nonce count a
+	// request under it has used. At most NONCE_MAX: every request that fails
+	// authentication gets a fresh one, so without a bound any host on the
+	// LAN could grow the table (and the purge walk over it) at will; the
+	// oldest goes first, and a phone whose nonce went that way is simply
+	// challenged again with stale=true.
 	let new_nonce = () => {
 		let n = env.random();
 		let t = env.now();
+		let oldest = null, count = 0;
 
-		for (let k, at in nonces)
-			if (t - at > NONCE_TTL)
+		for (let k, e in nonces) {
+			if (t - e.at > NONCE_TTL) {
 				delete nonces[k];
-		nonces[n] = t;
+				continue;
+			}
+			count++;
+			if (oldest == null || e.at < nonces[oldest].at)
+				oldest = k;
+		}
+		if (count >= NONCE_MAX && oldest != null)
+			delete nonces[oldest];
+		nonces[n] = { at: t, nc: 0 };
 		return n;
 	};
 
-	// the authenticated user, or null after sending the challenge
+	// The digest-uri has to be the request's own URI (RFC 2617 3.2.2.5):
+	// the digest covers a.uri, and what sipd acts on is req.uri, so without
+	// this a captured header was good for any target — the number dialled
+	// comes from the Request-URI. Compared as sent, case aside: a phone
+	// copies its Request-URI into the header.
+	let same_uri = (a, b) => a != null && b != null && lc(a) == lc(b);
+
+	// The authenticated user, or null after sending the challenge.
+	// Replay protection is the nonce count (RFC 2617 3.2.2, qop=auth): a
+	// request under a nonce must count higher than every one before it, so
+	// a captured header cannot be sent again. Hence qop=auth is required —
+	// the RFC 2069 form without it has no count, and a header of that form
+	// stayed valid for the nonce's whole lifetime. A correct digest under a
+	// nonce sipd no longer holds (expired, dropped, a restart) is answered
+	// with stale=true: the phone then retries with the new nonce without
+	// asking its user for the password again (RFC 2617 3.2.1).
 	let authenticate = (req, from, header, status, reason, challenge_header) => {
 		let a = S.auth_parse(S.get(req, header));
 		let user = a ? cfg.users[a.username] : null;
+		let stale = false;
 
-		if (a && user && nonces[a.nonce] != null && a.realm == cfg.realm &&
-		    S.auth_check(a, req.method, user.password))
-			return a.username;
+		if (a && user && a.realm == cfg.realm && lc(a.qop ?? '') == 'auth' &&
+		    match(a.nc ?? '', /^[0-9a-fA-F]{8}$/) && same_uri(a.uri, req.uri) &&
+		    S.auth_check(a, req.method, user.password)) {
+			let n = nonces[a.nonce];
+			let nc = hex(a.nc);
+
+			if (n != null && env.now() - n.at <= NONCE_TTL && nc > n.nc) {
+				n.nc = nc;
+				return a.username;
+			}
+			if (n == null || env.now() - n.at > NONCE_TTL)
+				stale = true;
+			else
+				log('warn', sprintf('sipd: %s from %s:%d repeats nonce count %s — refused as a replay',
+					a.username, from.address, from.port, a.nc));
+		}
 
 		send(S.response(req, status, reason, { to_tag: tag(), headers: [
-			[ challenge_header, S.challenge(cfg.realm, new_nonce()) ] ] }), source(from));
+			[ challenge_header, S.challenge(cfg.realm, new_nonce(), stale) ] ] }), source(from));
 		return null;
 	};
 
@@ -590,7 +647,7 @@ function create(env)
 		}
 		let fail = (st, why) => send(S.response(req, st, why[0], { headers: why[1] ? [
 			[ 'Warning', sprintf('399 wwand-ims "%s"', why[1]) ] ] : [] }), source(from));
-		if (from.address != c.addr?.address)
+		if (!from_phone(c, from))
 			return fail(403, [ 'Forbidden' ]);
 		if (c.state != 'up' || !c.lc || c.lc.state != 'confirmed')
 			return fail(491, [ 'Request Pending', 'the call is not established' ]);
@@ -941,7 +998,7 @@ function create(env)
 		let to_tag = S.param(S.get(req, 'to'), 'tag');
 		// a re-INVITE: an offer inside a running call
 		if (c0 && to_tag != null)
-			return lan_offer(c0, req, from);
+			return from_phone(c0, from) ? lan_offer(c0, req, from) : not_phone(req, from);
 		if (to_tag != null)
 			return send(S.response(req, 481, 'Call/Transaction Does Not Exist'), source(from));
 		// a retransmission of the INVITE we are handling: repeat our answer
@@ -1163,12 +1220,15 @@ function create(env)
 
 	let in_dialog = (req) => calls[S.get(req, 'call-id') ?? ''];
 
+
 	let on_cancel = (req, from) => {
 		let c = in_dialog(req);
 
 		if (!c || c.dir != 'out') {
 			return send(S.response(req, 481, 'Call/Transaction Does Not Exist'), source(from));
 		}
+		if (!from_phone(c, from))
+			return not_phone(req, from);
 		send(S.response(req, 200, 'OK'), source(from));
 		if (c.state != 'up') {
 			c.last = S.response(c.req, 487, 'Request Terminated', { to_tag: c.local_tag });
@@ -1183,6 +1243,8 @@ function create(env)
 		let c = in_dialog(req);
 		if (!c)
 			return send(S.response(req, 481, 'Call/Transaction Does Not Exist'), source(from));
+		if (!from_phone(c, from))
+			return not_phone(req, from);
 
 		send(S.response(req, 200, 'OK'), source(from));
 		end_call(c, 'phone hung up');
@@ -1287,6 +1349,8 @@ function create(env)
 		}
 		case 'INFO': {
 			let c = in_dialog(msg);
+			if (c && !from_phone(c, from))
+				return not_phone(msg, from);
 			return c ? lan_info(c, msg, from)
 				: send(S.response(msg, 481, 'Call/Transaction Does Not Exist'), source(from));
 		}
@@ -1295,6 +1359,8 @@ function create(env)
 			return send(S.response(msg, 200, 'OK'), source(from));
 		case 'UPDATE': {
 			let c = in_dialog(msg);
+			if (c && !from_phone(c, from))
+				return not_phone(msg, from);
 			return c ? lan_offer(c, msg, from)
 				: send(S.response(msg, 481, 'Call/Transaction Does Not Exist'), source(from));
 		}

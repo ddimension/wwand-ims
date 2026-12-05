@@ -434,9 +434,13 @@ function diversion_headers(divs, host)
 	return out;
 }
 
-function challenge(realm, nonce)
+// stale: the client's digest was right, only its nonce is no longer ours;
+// it retries with the new one without asking for the password (RFC 2617
+// 3.2.1)
+function challenge(realm, nonce, stale)
 {
-	return sprintf('Digest realm="%s", nonce="%s", algorithm=MD5, qop="auth"', realm, nonce);
+	return sprintf('Digest realm="%s", nonce="%s", algorithm=MD5, qop="auth"%s', realm, nonce,
+		stale ? ', stale=true' : '');
 }
 
 return {
