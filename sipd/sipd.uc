@@ -458,6 +458,9 @@ if (backend == 'ue') {
 			cb(r ?? { error: 'ubus', detail: ubus.error() });
 		},
 		profile_for: (sim) => PROFILE.ue_opts(PROFILE.select(profiles, im.profile, sim)),
+		// no core yet: no phone can be asked, so the call is refused like one
+		// with no phone registered
+		admit: (inc) => core ? core.line_admit(inc) : { status: 480, reason: 'Temporarily Unavailable' },
 		on_incoming: (inc) => core?.on_line_incoming(inc) });
 }
 

@@ -257,19 +257,24 @@ function create(env)
 	// ---- the UE line: SDP and media ---------------------------------------------------
 
 	// the speech codec of an SDP, for the relay's keepalive and the call's
-	// record: the first payload type on the audio m-line that is one the UE
-	// relays (in an answer that is the one in use), its clock and framing.
-	// A static payload type needs no rtpmap (RFC 3551 6).
-	const STATIC_PT = { '0': 'PCMU', '8': 'PCMA', '9': 'G722' };
+	// record: the first payload type on the audio m-line that is speech (in
+	// an answer that is the one in use), its name, clock and framing. Every
+	// codec is relayed, so it may be one sipd knows nothing about: name
+	// 'unknown' for a dynamic payload type without an rtpmap, and the relay
+	// sends no keepalive for a name it does not know (relay.uc ka_frame). A
+	// static payload type needs no rtpmap (RFC 3551 6).
+	const STATIC_PT = { '0': 'PCMU', '3': 'GSM', '8': 'PCMA', '9': 'G722', '13': 'CN', '18': 'G729' };
 	let amr_of = (sdp) => {
 		let ml = match(sdp ?? '', /(^|\n)m=audio [0-9]+ RTP\/AVPF? ([^\r\n]*)/);
 		for (let pt in split(trim(ml?.[2] ?? ''), /\s+/)) {
-			let m = match(sdp, regexp('a=rtpmap:' + pt + ' (EVS|AMR-WB|AMR|G722|PCMA|PCMU)/', 'i'));
-			let name = m ? uc(m[1]) : (match(sdp, regexp('a=rtpmap:' + pt + ' ')) ? null : STATIC_PT[pt]);
-			if (!name)
+			if (!length(pt))
+				continue;
+			let m = match(sdp, regexp('a=rtpmap:' + pt + ' ([^/\r\n]+)/([0-9]+)'));
+			let name = m ? uc(trim(m[1])) : (STATIC_PT[pt] ?? 'unknown');
+			if (name == 'TELEPHONE-EVENT' || name == 'CN')
 				continue;
 			let f = match(sdp, regexp('a=fmtp:' + pt + ' ([^\r\n]*)'));
-			return { pt: +pt, rate: (name == 'EVS' || name == 'AMR-WB') ? 16000 : 8000, name: name, evs: name == 'EVS',
+			return { pt: +pt, rate: m ? +m[2] : 8000, name: name, evs: name == 'EVS',
 			         octet: f != null && match(f[1], /octet-align *= *1/) != null };
 		}
 		return null;
@@ -737,7 +742,7 @@ function create(env)
 				[ 'Warning', '399 wwand-ims "IMS not registered"' ] ] }), source(from));
 		if (!U.sdp_relay(req.body, '::1', 1, 1))
 			return send(S.response(req, 488, 'Not Acceptable Here', { to_tag: tag(), headers: [
-				[ 'Warning', '305 wwand-ims "offer EVS, AMR-WB, AMR, G.722 or G.711"' ] ] }), source(from));
+				[ 'Warning', '305 wwand-ims "the offer carries no audio codec"' ] ] }), source(from));
 		let m = env.relay.alloc();
 		if (m && video_on() && U.has_video(req.body))
 			env.relay.video?.(m);
@@ -788,16 +793,29 @@ function create(env)
 
 	// ---- incoming over the UE line -----------------------------------------------------
 
+	// whether an incoming call can be taken: null, or the response that turns
+	// it away (logged and recorded as missed here). The UE asks this before
+	// it answers the network (line_ue admit), so a call with no phone to
+	// ring sets up nothing and the network's forwarding takes it.
+	let line_refuse = (number) => {
+		let user = registered();
+		if (user && room())
+			return null;
+		log('warn', sprintf('sipd: incoming call from %s: %s', number ?? '?', user ? 'busy' : 'no phone registered'));
+		let now = env.now();
+		record({ start: now, end: now, dir: 'in', number: number, extension: user, result: 'missed',
+		         reason: user ? 'busy' : 'no phone registered', backend: 'ue' });
+		return user ? { status: 486, reason: 'Busy Here' } : { status: 480, reason: 'Temporarily Unavailable' };
+	};
+
 	let on_line_incoming = (inc) => {
 		let user = registered();
 		let lc = inc.call;
 
-		if (!user || !room()) {
-			log('warn', sprintf('sipd: incoming call from %s: %s', inc.number ?? '?', user ? 'busy' : 'no phone registered'));
-			let now = env.now();
-			record({ start: now, end: now, dir: 'in', number: inc.number, extension: user, result: 'missed',
-			         reason: user ? 'busy' : 'no phone registered', backend: 'ue' });
-			lc.reject(user ? 486 : 480, user ? 'Busy Here' : 'Temporarily Unavailable');
+		// admitted a moment ago, so this only fires for a line without admit
+		let no = line_refuse(inc.number);
+		if (no) {
+			lc.reject(no.status, no.reason);
 			env.relay.stop(inc.media);
 			return;
 		}
@@ -1300,6 +1318,7 @@ function create(env)
 		on_packet: on_packet,
 		on_call_event: on_call_event,
 		on_line_incoming: on_line_incoming,
+		line_admit: (inc) => line_refuse(inc?.number),
 		bindings: () => bindings,
 		// bindings saved by an earlier run (env.bindings_changed): the ones not
 		// expired come back, so a restart does not wait for the next REGISTER;

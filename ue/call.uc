@@ -106,18 +106,116 @@ export function qos_parse(sdp)
 	return r.any ? r : null;
 }
 
+// ---- bandwidth (b=AS) ---------------------------------------------------------
+//
+// The network sizes the call's voice bearer (QCI 1, a guaranteed bit rate)
+// from b=AS (TS 29.213 6.3, the P-CSCF's QoS mapping; from memory, not
+// re-read 2026-12-05), so b=AS has to cover the codec at the highest rate
+// its fmtp allows, with the IP, UDP and RTP headers of a 20 ms packet: 40
+// bytes over IPv4, 60 over IPv6. A bearer sized below the stream polices
+// the excess away. Checked against Vodafone DE's own offer (EVS up to 24.4,
+// IPv6): b=AS:50, which is what this gives (research mt16.log, RG650E,
+// 2026-11-14). A fixed 41 fits AMR-WB 23.85 over IPv4 only (49 over IPv6)
+// and G.711 not at all (80 over IPv4, 88 over IPv6).
+
+// the speech bits of a frame per mode (TS 26.101 / TS 26.201: the mode's
+// bit rate times 20 ms)
+const AMR_BITS = [ 95, 103, 118, 134, 148, 159, 204, 244 ];
+const AMRWB_BITS = [ 132, 177, 253, 285, 317, 365, 397, 461, 477 ];
+
+// the RTP payload of one 20 ms packet at the codec's highest allowed rate,
+// in bytes: 0 for what carries no speech (telephone-event, CN), null for a
+// codec of unknown size
+let payload_bytes = (name, fmtp) => {
+	let f = fmtp ?? '';
+	// AMR and AMR-WB: the highest mode of mode-set (all without one), plus
+	// the payload header, octet-aligned a CMR and a ToC byte, bandwidth-
+	// efficient 4 + 6 bits ahead of the speech bits (RFC 4867 4.3, 4.4)
+	let amr = (tbl) => {
+		let top = -1;
+		let ms = match(f, /mode-set\s*=\s*([0-9, ]+)/);
+		for (let x in (ms ? split(ms[1], ',') : []))
+			if (+trim(x) >= 0 && +trim(x) < length(tbl) && +trim(x) > top)
+				top = +trim(x);
+		let bits = tbl[top >= 0 ? top : length(tbl) - 1];
+		return match(f, /octet-align\s*=\s*1/) ? 2 + int((bits + 7) / 8) : int((10 + bits + 7) / 8);
+	};
+	switch (uc(split(name ?? '', '/')[0])) {
+	case 'AMR':
+		return amr(AMR_BITS);
+	case 'AMR-WB':
+		return amr(AMRWB_BITS);
+	case 'EVS': {
+		// the top of br, br-send and br-recv (RFC-style ranges "5.9-24.4");
+		// none of them allows every EVS rate, up to 128 kbit/s. Plus a CMR
+		// and a ToC byte (header-full format, TS 26.445 A.2; from memory)
+		let br = 0;
+		for (let p in split(f, ';')) {
+			let m = match(trim(p), /^br(-send|-recv)?\s*=\s*([0-9.]+)(-([0-9.]+))?$/);
+			if (m && +(m[4] ?? m[2]) > br)
+				br = +(m[4] ?? m[2]);
+		}
+		return 2 + int(((br || 128) * 20 + 7) / 8);
+	}
+	case 'PCMA':
+	case 'PCMU':
+	case 'G722':
+		return 160;     // 8 bits at 8000 a second (G.722: 4 + 4 bits at 16000)
+	case 'G729':
+		return 20;
+	case 'GSM':
+		return 33;
+	case 'TELEPHONE-EVENT':
+	case 'CN':
+		return 0;
+	}
+	return null;
+};
+
+// b=AS in kbit/s for the payload types `pts` of an audio section on a leg
+// whose address is `addr`: the largest of them. A codec of unknown size
+// takes `fallback` (the b=AS its sender stated) when that is larger; null
+// when nothing at all is known, and the caller states no b=AS.
+let audio_as = (pts, rtpmap, fmtp, addr, fallback) => {
+	let hdr = index(addr, ':') >= 0 ? 60 : 40;
+	let top = null, unknown = false;
+	for (let p in pts) {
+		let b = payload_bytes(rtpmap[p], fmtp[p]);
+		if (b == null)
+			unknown = true;
+		else if (b > 0) {
+			// bytes * 8 bits * 50 packets a second, in kbit/s, rounded up
+			let k = int(((b + hdr) * 400 + 999) / 1000);
+			if (top == null || k > top)
+				top = k;
+		}
+	}
+	return (unknown && fallback != null && (top == null || fallback > top)) ? fallback : top;
+};
+
+// the b=AS a section states, else the session's; null without one
+let sect_as = (sec, head) => {
+	for (let l in [ ...sec.lines, ...head ]) {
+		let m = match(l, /^b=AS:([0-9]+)/);
+		if (m)
+			return +m[1];
+	}
+	return null;
+};
+
 export function sdp_offer(addr, port, session, qos, version)
 {
 	let fam = index(addr, ':') >= 0 ? 'IP6' : 'IP4';
+	let as = sprintf('b=AS:%d', audio_as([ '97', '98' ], { '97': 'AMR-WB/16000/1', '98': 'AMR/8000/1' }, {}, addr));
 	let s = [
 		'v=0',
 		sprintf('o=wwand-ims %d %d IN %s %s', session, version ?? session, fam, addr),
 		's=-',
 		sprintf('c=IN %s %s', fam, addr),
-		'b=AS:41',
+		as,
 		't=0 0',
 		sprintf('m=audio %d RTP/AVP 97 98 100 101', port),
-		'b=AS:41',
+		as,
 		'a=rtpmap:97 AMR-WB/16000/1',
 		'a=fmtp:97 mode-change-capability=2;max-red=0',
 		'a=rtpmap:98 AMR/8000/1',
@@ -151,11 +249,14 @@ export const UE_CODECS = {
 	'pcma':   { re: /^PCMA\/8000/i,    rate: 8000 },
 	'pcmu':   { re: /^PCMU\/8000/i,    rate: 8000 },
 };
-const SPEECH = /^(EVS|AMR-WB|AMR|G722|PCMA|PCMU)\//i;
+// what an audio section carries besides speech: an SDP of only these has
+// no voice to relay
+const NO_SPEECH = /^(telephone-event|CN)\//i;
 
 // static payload types (RFC 3551 6) need no rtpmap line, and a G.711 phone
 // often sends none: their names as if it had
-const STATIC_PT = { '0': 'PCMU/8000', '8': 'PCMA/8000', '9': 'G722/8000' };
+const STATIC_PT = { '0': 'PCMU/8000', '3': 'GSM/8000', '8': 'PCMA/8000', '9': 'G722/8000',
+                    '13': 'CN/8000', '18': 'G729/8000' };
 const DEFAULT_PREFER = [ 'amr-wb', 'amr' ];
 
 // the audio direction of an SDP: sendrecv | sendonly | recvonly | inactive.
@@ -308,7 +409,7 @@ export function sdp_answer(offer, addr, port, session, qos, version, prefer, vpo
 	for (let sec in sx.media) {
 		if (sec === au) {
 			push(s, sprintf('m=audio %d %s %s', port, au.proto, dtmf != null ? codec + ' ' + dtmf : codec),
-				'b=AS:41', sprintf('a=rtpmap:%s %s', codec, rtpmap[codec]));
+				sprintf('b=AS:%d', audio_as([ codec ], rtpmap, fmtp, addr)), sprintf('a=rtpmap:%s %s', codec, rtpmap[codec]));
 			if (fmtp[codec])
 				push(s, sprintf('a=fmtp:%s %s', codec, fmtp[codec]));
 			if (dtmf != null) {
@@ -330,13 +431,16 @@ export function sdp_answer(offer, addr, port, session, qos, version, prefer, vpo
 }
 
 // The media of `src` (an SDP from the other leg of a B2BUA) for this leg:
-// the audio with only the UE_CODECS and telephone-event, their payload
-// types, rtpmap and fmtp unchanged, so the RTP can be relayed 1:1 (no
-// transcoding, no payload type rewrite); address and ports are ours. With
-// vport a video m-line goes across as well (video_block); without it, and
-// for any other m-line, the section stays in its place refused (port 0),
-// as an answer must keep them. null when src carries none of the
-// UE_CODECS.
+// every audio payload type with its rtpmap and fmtp unchanged, so the RTP
+// can be relayed 1:1 (no transcoding, no payload type rewrite); address and
+// ports are ours. Nothing is filtered: the relay never reads the codec, and
+// the far end picks only what it can take (RFC 3264 6), so a codec the
+// other side does not know costs nothing, while one dropped here could
+// have been the only one both ends share. b=AS is worked out for this leg
+// (audio_as). With vport a video m-line goes across as well (video_block);
+// without it, and for any other m-line, the section stays in its place
+// refused (port 0), as an answer must keep them. null when src carries no
+// audio payload type that is speech.
 export function sdp_relay(src, addr, port, session, qos, version, vport)
 {
 	let sx = sdp_sections(src);
@@ -346,9 +450,10 @@ export function sdp_relay(src, addr, port, session, qos, version, vport)
 	// (RFC 3264 8.4). A fixed sendrecv here answered every hold with "keep
 	// sending", and the held side's media watchdog then ended the call.
 	let dir = sdp_dir(src);
-	let keep = filter(pts, (p) => match(rtpmap[p] ?? '', SPEECH) || match(rtpmap[p] ?? '', /^telephone-event\//i));
-	if (!length(filter(keep, (p) => match(rtpmap[p], SPEECH))))
+	let keep = filter(pts, (p) => length(p) > 0);
+	if (!length(filter(keep, (p) => !match(rtpmap[p] ?? '', NO_SPEECH))))
 		return null;
+	let as = audio_as(keep, rtpmap, fmtp, addr, sect_as(au, sx.head));
 
 	let fam = index(addr, ':') >= 0 ? 'IP6' : 'IP4';
 	let s = [
@@ -362,9 +467,12 @@ export function sdp_relay(src, addr, port, session, qos, version, vport)
 		if (sec === au) {
 			// the transport profile as it came: an answer must keep the offer's
 			// (RFC 3264 6), and RTP/AVPF is RTP/AVP with feedback on top
-			push(s, sprintf('m=audio %d %s %s', port, au.proto, join(' ', keep)), 'b=AS:41');
+			push(s, sprintf('m=audio %d %s %s', port, au.proto, join(' ', keep)));
+			if (as != null)
+				push(s, sprintf('b=AS:%d', as));
 			for (let p in keep) {
-				push(s, sprintf('a=rtpmap:%s %s', p, rtpmap[p]));
+				if (rtpmap[p])
+					push(s, sprintf('a=rtpmap:%s %s', p, rtpmap[p]));
 				if (fmtp[p])
 					push(s, sprintf('a=fmtp:%s %s', p, fmtp[p]));
 			}
@@ -409,7 +517,10 @@ export function sdp_has_video(sdp)
 // o: { ue_addr, port_c, port_s, pcscf: { addr, port_s, port_c }, route: [ ... ],
 //      impu, contact_user, imei_urn, pani, sec_verify, rtp_port, timer, send,
 //      log, t1, user_agent, call_id, from_tag, preconditions, qos_wait, mt_mode,
-//      alert_delay, codecs, video, video_port }
+//      alert_delay, codecs, video, video_port, admit }
+//
+// admit(msg) (optional): asked for an incoming INVITE before it is answered;
+// null takes the call, { status, reason } rejects it there.
 //
 // preconditions (default true): offer them on dial(), and use them on an
 // incoming call whose offer carries them. qos_wait(cb, { video }) is called
@@ -960,6 +1071,16 @@ export function create(o)
 		self.offer = msg.body;
 
 		uas_send(uas_resp(100, 'Trying'));
+
+		// o.admit(msg): whether the LAN side can take the call at all, asked
+		// before anything is answered. Turned away here, the network gets its
+		// final response before any 183, sets up no voice bearer and goes on
+		// with its call forwarding (voicemail); answered first and rejected
+		// after, the network was told yes and then no in the same breath.
+		// null, or { status, reason } to reject with.
+		let no = o.admit?.(msg);
+		if (no)
+			return uas_final_error(no.status, no.reason, 'rejected');
 
 		// preconditions (RFC 3312): when the offer carries them and the
 		// INVITE supports or requires the extension (and we may use them)

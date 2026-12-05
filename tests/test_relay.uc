@@ -276,5 +276,12 @@ r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 9, ims_rate: 8000, ims_codec: 'G722
 w.advance(200);
 eq(length(m.ims.rtp.out), 0, 'keepalive G.722: none');
 r.stop(m);
+// a codec relayed without being known (every one is): no keepalive, a frame
+// in the wrong format would be noise at the far end
+m = r.alloc();
+r.connect(m, { lan: PHONE, ims: MGW, ims_pt: 111, ims_rate: 48000, ims_codec: 'OPUS' });
+w.advance(200);
+eq(length(m.ims.rtp.out), 0, 'keepalive for a codec it does not know: none');
+r.stop(m);
 
 done();

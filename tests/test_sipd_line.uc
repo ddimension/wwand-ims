@@ -180,10 +180,17 @@ dial_out(replace(replace(replace(PBX_OFFER, 'RTP/AVP 96 97 8 101', 'RTP/AVP 8 10
 ok(length(dials) == n_dials + 1 && match(dials[n_dials].opts.offer(null, 3), /m=audio 40100 RTP\/AVP 8 101\r/) != null,
 	'out: PCMA alone, without an rtpmap -> dialled with it');
 dials[n_dials].ev('ended', { status: 488, reason: 'rejected' });
-// an offer with nothing the UE relays: refused before the line is asked
+// a codec no IMS network is known to take is relayed all the same: the
+// network decides, and b=AS is sized for it (GSM 33 bytes + 60 over IPv6)
 n_dials = length(dials);
 dial_out(replace(replace(PBX_OFFER, 'RTP/AVP 96 97 8 101', 'RTP/AVP 3 101'), /a=rtpmap:(9[67]|8) [^\r]*\r\n/g, ''), 'out5b@pbx');
-eq([ last().status, length(dials) ], [ 488, n_dials ], 'out: GSM only in the offer -> 488, nothing dialled');
+ok(length(dials) == n_dials + 1 && match(dials[n_dials].opts.offer(null, 3), /m=audio 40100 RTP\/AVP 3 101\r\nb=AS:38\r/) != null,
+	'out: GSM only in the offer -> dialled with it, b=AS for GSM');
+dials[n_dials].ev('ended', { status: 488, reason: 'rejected' });
+// an offer with no speech at all: refused before the line is asked
+n_dials = length(dials);
+dial_out(replace(replace(PBX_OFFER, 'RTP/AVP 96 97 8 101', 'RTP/AVP 101'), /a=rtpmap:(9[67]|8) [^\r]*\r\n/g, ''), 'out5c@pbx');
+eq([ last().status, length(dials) ], [ 488, n_dials ], 'out: telephone-event only in the offer -> 488, nothing dialled');
 
 line_ready = false;
 dial_out(PBX_OFFER, 'out6@pbx');
@@ -522,6 +529,12 @@ eq(c2.restore_history([ { start: 1, result: 'answered' }, 'junk', { result: 'no 
 eq([ c2.restore_history({ start: 1 }), c2.restore_history(null), c2.history() ], [ 0, 0, [] ],
 	'restore_history: not a list -> empty');
 eq(c2.extensions(), { asterisk: { registered: false } }, 'extensions: a fresh core knows the user, not registered');
+// no phone: the UE asks before it answers, and the call is turned away
+eq(c2.line_admit({ number: '+491622000000' }), { status: 480, reason: 'Temporarily Unavailable' },
+	'line_admit: no phone registered -> 480');
+eq([ c2.history()[0].result, c2.history()[0].reason ], [ 'missed', 'no phone registered' ],
+	'line_admit: recorded as a missed call');
+eq(core.line_admit({ number: '+491622000000' }), null, 'line_admit: a registered phone and room -> null');
 let ex = core.extensions().asterisk;
 eq([ ex.registered, ex.address, ex.port, ex.transport ], [ true, '10.0.248.22', 6060, 'UDP' ],
 	'extensions: the registered PBX');

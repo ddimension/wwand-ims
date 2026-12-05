@@ -43,8 +43,11 @@ not yet on hardware): hold and resume either way (the re-INVITE goes to the
 other leg, `a=sendonly`/`inactive` with it); two calls at once (call
 waiting, a consultation call); call transfer (ECT, TS 24.629: the phone's
 REFER, blind or with `Replaces`, into the IMS dialog); DTMF from a phone
-that sends SIP INFO (turned into RFC 4733 events); EVS, G.722 and G.711
-passed through besides AMR-WB/AMR (`sip_gateway list ue_codec`); video
+that sends SIP INFO (turned into RFC 4733 events); every audio codec
+relayed as offered, so the network decides (an incoming call is answered
+from `sip_gateway list ue_codec`, default AMR-WB, AMR), with `b=AS` sized
+for the codec; an incoming call with no phone registered refused (480)
+before the UE answers it, so the network forwards it (voicemail); video
 calls (ViLTE, `ims_modem option video`, waiting for the QCI 2 bearer).
 `docs/design.md` section 5.13.
 

@@ -37,7 +37,7 @@ Decisions (2026-11-14):
 | Topic | Decision |
 |---|---|
 | Operator settings | profiles in `/etc/config/wwand_ims`; the modem's carrier MBN is a **source** for them, read by an import tool (MBN -> profile), with an override layer on top (GDSP). At run time only the profile counts |
-| Media | the codecs are passed through 1:1, no transcoding: the relay only moves RTP/RTCP between the LAN phone and the IMS PDN address. The LAN phone must speak what the network speaks (AMR-WB/AMR, RFC 4867) |
+| Media | the codecs are passed through 1:1, no transcoding: the relay only moves RTP/RTCP between the LAN phone and the IMS PDN address. Every audio codec of an SDP goes across (the far end picks what it takes); the LAN phone and the network must share one, in practice AMR-WB/AMR (RFC 4867) |
 | IPsec (sec-agree) | kernel ESP in transport mode, SAs and policies over **NETLINK_XFRM** from a small native module (`src/xfrm`), no `ip xfrm` CLI, no IKE daemon |
 | Isolation | the IMS PDN in a VRF of its own (or its own routing table with rules): the UE's sockets, the relay and the xfrm selectors live there, nothing of the LAN or the data PDN reaches it |
 | Emergency calls | not yet. sipd recognises the emergency numbers and refuses them audibly instead of letting them die silently |
@@ -567,6 +567,28 @@ is in `ue/call.uc` (the IMS leg), `sipd/core.uc` (between the legs) and
   the event's packets, the phone's audio of that time dropped (RFC 4733
   2.5.1.2). A second SSRC or a jump in the numbers would look like loss or
   a new source to the far end.
+- **No filter on the codecs.** An SDP goes to the other leg with every
+  audio payload type, rtpmap and fmtp as it came (`ue/call.uc` sdp_relay):
+  the relay never reads the codec, and the far end answers only what it
+  takes (RFC 3264 6), so a codec the other side does not know costs
+  nothing, while one dropped could have been the only one both ends share.
+  Only an offer with no speech at all (telephone-event, CN) gets a 488. A
+  codec sipd does not know gets no keepalive (`sipd/relay.uc` ka_frame).
+- **b=AS per codec.** The network sizes the voice bearer (QCI 1, a
+  guaranteed bit rate) from b=AS, so it is worked out per leg: the codec's
+  payload at the highest rate its fmtp allows (AMR/AMR-WB mode-set and
+  framing, EVS br) plus 40 bytes of IPv4 or 60 of IPv6/UDP/RTP headers, 50
+  packets a second, the largest codec of an offer. Vodafone DE states 50
+  for EVS up to 24.4 over IPv6, which is what this gives (mt16.log,
+  2026-11-14). The fixed 41 before fit AMR-WB 23.85 over IPv4 only and
+  G.711 (88 over IPv6) not at all. A codec of unknown size takes the b=AS
+  its sender stated; with none, no b=AS is stated.
+- **No phone, no answer.** An incoming call is checked against the LAN
+  side before the UE answers it (`ue/call.uc` admit, sipd core
+  line_admit): with no phone registered it gets a 480, busy a 486, before
+  any 183, so no voice bearer is set up and the network's call forwarding
+  (voicemail) takes it. Answering first and rejecting after told the
+  network yes and then no.
 - **EVS.** Passed through like AMR (no transcoding: the codec is patented
   and too heavy for a router). An outgoing call offers what the phone
   offers. An incoming one is answered by the UE before the phone is asked

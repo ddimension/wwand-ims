@@ -169,13 +169,20 @@ export function create(o)
 		return s;
 	};
 	const PCMA_SIL = g711_silence(0xd5), PCMU_SIL = g711_silence(0xff);
+	// Every codec is relayed, and one not named here gets no keepalive
+	// either: a frame in the wrong format would be noise at the far end. No
+	// codec name at all (a caller that gives only the payload type) is AMR.
 	let ka_frame = (m) => {
 		switch (m.ka_codec) {
 		case 'PCMA': return PCMA_SIL;
 		case 'PCMU': return PCMU_SIL;
-		case 'G722': return null;
+		case null:
+		case 'AMR':
+		case 'AMR-WB':
+		case 'EVS':
+			return m.ka_evs ? chr(0x0f) : m.ka_octet ? chr(0xf0, 0x7c) : chr(0xf7, 0xc0);
 		}
-		return m.ka_evs ? chr(0x0f) : m.ka_octet ? chr(0xf0, 0x7c) : chr(0xf7, 0xc0);
+		return null;
 	};
 
 	// NO_DATA keepalive towards the IMS side: until the LAN side sends, and

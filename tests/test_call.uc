@@ -48,10 +48,11 @@ function clock()
 	return c;
 }
 
-function setup()
+function setup(extra)
 {
 	let s = { clk: clock(), out: [], events: [] };
 	s.call = CALL.create({
+		...(extra ?? {}),
 		ue_addr: UE, port_c: 5062, port_s: 5064,
 		pcscf: { addr: PC, port_s: 6000, port_c: 32838 },
 		route: [],
@@ -747,5 +748,44 @@ s = confirmed();
 s.call.reoffer('INVITE', (a, b, c) => ANSWER, null);
 s.call.on_message(resp(s.last().msg, 200, 'OK', [ [ 'Contact', '<sip:moved@[2a01::7]:5090>' ] ], ANSWER));
 eq(s.last().msg.uri, 'sip:moved@[2a01::7]:5090', 'reoffer: the ACK goes to the target the 2xx names');
+
+// ---- b=AS: sized for the codec at its top rate, with this leg's headers -----------------
+let as_of = (sdp) => +(match(sdp ?? '', /\nb=AS:([0-9]+)\r/)?.[1] ?? -1);
+eq([ as_of(CALL.sdp_offer(UE, 40000, 7)), as_of(CALL.sdp_offer('10.0.0.5', 40000, 7)) ], [ 49, 41 ],
+	'b=AS: our offer, AMR-WB 23.85 bandwidth-efficient: 49 over IPv6, 41 over IPv4');
+eq(as_of(CALL.sdp_answer(EVS_OFFER, UE, 40000, 9, null, 9, [ 'evs' ])), 50,
+	'b=AS: EVS up to 24.4 over IPv6 -> 50, as Vodafone DE states it for the same offer');
+eq([ as_of(CALL.sdp_answer(EVS_OFFER, UE, 40000, 9, null, 9, [ 'pcma' ])),
+     as_of(CALL.sdp_answer(EVS_OFFER, '10.0.0.5', 40000, 9, null, 9, [ 'pcma' ])) ], [ 88, 80 ],
+	'b=AS: G.711 -> 88 over IPv6, 80 over IPv4 (a fixed 41 starved it)');
+eq(as_of(CALL.sdp_answer(replace(NET_OFFER, 'a=fmtp:107 octet-align=1;', 'a=fmtp:107 octet-align=1;mode-set=0,2;'),
+		UE, 40000, 9, null, 9, [ 'amr-wb' ])), 49,
+	'b=AS: the first AMR-WB is the one answered (no mode-set): 49');
+eq(as_of(CALL.sdp_relay(replace(replace(NET_OFFER, 'RTP/AVP 116 107 118 96 111 110', 'RTP/AVP 107 111'),
+		'octet-align=1;', 'octet-align=1;mode-set=0,2;'), UE, 40000, 9)), 38,
+	'b=AS: AMR-WB octet-aligned, mode-set up to 12.65 -> 38');
+eq(as_of(CALL.sdp_relay(EVS_OFFER, UE, 40000, 9)), 88, 'b=AS: a relayed offer is sized for its largest codec (PCMA)');
+
+// ---- every audio codec is relayed --------------------------------------------------------
+let OPUS = 'v=0\r\nc=IN IP4 10.0.0.9\r\nb=AS:64\r\nt=0 0\r\nm=audio 5004 RTP/AVP 111 120 101\r\n' +
+	'a=rtpmap:111 opus/48000/2\r\na=fmtp:111 useinbandfec=1\r\na=rtpmap:101 telephone-event/8000\r\n';
+let opus_rel = CALL.sdp_relay(OPUS, UE, 40000, 9);
+ok(match(opus_rel, /m=audio 40000 RTP\/AVP 111 120 101\r\nb=AS:64\r/) != null &&
+   index(opus_rel, 'a=fmtp:111 useinbandfec=1') >= 0 && index(opus_rel, 'a=rtpmap:120') < 0 && index(opus_rel, 'null') < 0,
+	'sdp_relay: Opus and an unnamed payload type pass, fmtp kept, no rtpmap made up, b=AS the sender\'s');
+eq(as_of(CALL.sdp_relay(replace(OPUS, 'b=AS:64\r\n', ''), UE, 40000, 9)), -1,
+	'sdp_relay: an unknown codec and no b=AS from its sender -> none stated');
+eq(CALL.sdp_relay('v=0\r\nc=IN IP4 1.2.3.4\r\nm=audio 5 RTP/AVP 101 13\r\na=rtpmap:101 telephone-event/8000\r\n', UE, 1, 1), null,
+	'sdp_relay: telephone-event and CN alone are no speech -> null');
+
+// ---- admit: a call the LAN side cannot take is refused before any answer ----------------
+let asked = [];
+s = setup({ admit: (msg) => { push(asked, SIP.get(msg, 'call-id')); return { status: 480, reason: 'Temporarily Unavailable' }; } });
+s.call.incoming(CALL.initial_invite(net_invite('100rel, precondition')), s.ev);
+eq(map(s.out, (x) => x.msg.status), [ 100, 480 ], 'admit refused: 100, then 480 at once, no 183');
+eq([ s.call.state, asked ], [ 'ended', [ 'incall1' ] ], 'admit refused: ended, asked once with the INVITE');
+s = setup({ admit: () => null });
+s.call.incoming(CALL.initial_invite(net_invite('100rel')), s.ev);
+eq(s.out[1].msg.status, 180, 'admit null: the call goes on (180)');
 
 done();

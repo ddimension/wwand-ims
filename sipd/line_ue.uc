@@ -26,6 +26,8 @@
 //
 // on_incoming(inc): inc = { call, media (relay.alloc()), number, called, set(ev) };
 // sipd calls inc.set(ev) to receive the call's events (queued until then).
+// admit({ number }) (optional): asked before the UE answers an incoming
+// INVITE; { status, reason } refuses it there, and on_incoming never runs.
 //
 // What the network wants that is not in the RFCs (Vodafone DE, Nokia/ALU
 // P-CSCF; research/rg650e-245/NOTES.md, 2026-11-14):
@@ -869,6 +871,9 @@ export function create(o)
 			// what the LAN side takes (sip_gateway list ue_codec): the codec
 			// the UE answers an incoming call with, before the phone is asked
 			codecs: o.codecs,
+			// an incoming call no phone can take is refused before the UE
+			// answers it (sipd core line_admit)
+			admit: o.admit ? ((msg) => o.admit({ number: caller_of(msg) })) : null,
 			// ViLTE (ims_modem option video): the ;video tag, and an incoming
 			// call's video answered on the relay's video port
 			video: !!o.video, video_port: video_port,
