@@ -21,7 +21,7 @@
 		},
 		"depends": {
 			"acl": [
-				"luci-app-wwand-ims"
+				"luci-app-wwand-ims-config"
 			],
 			"uci": {
 				"wwand_ims": true

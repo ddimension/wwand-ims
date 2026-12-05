@@ -1,20 +1,31 @@
 {
 	"luci-app-wwand-ims": {
-		"description": "Grant access to the wwand-ims VoLTE status and settings",
+		"description": "Grant access to the wwand-ims VoLTE status page: sipd's registration, the phones registered, the calls. Nothing of /etc/config/wwand_ims, which holds the extensions' SIP passwords: that is the separate role luci-app-wwand-ims-config, since rpcd grants a whole config, not options",
 		"read": {
 			"ubus": {
 				"wwand-ims": [
 					"status",
-					"calls",
+					"calls"
+				],
+				"wwand-ims.*": [
+					"status",
+					"calls"
+				]
+			}
+		}
+	},
+	"luci-app-wwand-ims-config": {
+		"description": "Grant access to the wwand-ims VoLTE settings (/etc/config/wwand_ims). Reading them shows the extensions' SIP passwords, which let a phone register and call on this router's SIM: give it to whoever may change them",
+		"read": {
+			"ubus": {
+				"wwand-ims": [
+					"profile_snapshot"
+				],
+				"wwand-ims.*": [
 					"profile_snapshot"
 				],
 				"wwand": [
 					"status"
-				],
-				"wwand-ims.*": [
-					"status",
-					"calls",
-					"profile_snapshot"
 				]
 			},
 			"uci": [

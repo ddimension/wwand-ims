@@ -258,6 +258,24 @@ for (let op in [ 'answer', 'hangup' ]) {
 	eq(vreq, { volte: 0 }, 'volte_enable: volte 0 goes out');
 }
 
+// MBN paths: any absolute one from root, only below /tmp/wwand/ from a LuCI
+// login (ctx.session) — load and read together copied any root file anywhere
+for (let op in [ 'mbn_load', 'mbn_read' ]) {
+	let a = (p) => ({ path: p, id: '00' });
+	let r = null;
+	inst.ops[op]('m0', {}, a('/etc/shadow'), (e) => r = e, { session: true });
+	eq(r?.error, 'invalid_path', sprintf('%s: /etc/shadow refused for a login', op));
+	r = null;
+	inst.ops[op]('m0', {}, a('/tmp/wwand/../../etc/shadow'), (e) => r = e, { session: true });
+	eq(r?.error, 'invalid_path', sprintf('%s: a .. out of /tmp/wwand/ refused for a login', op));
+	r = 'unset';
+	inst.ops[op]('m0', {}, a('/tmp/wwand/x.mbn'), (e) => r = e, { session: true });
+	ok(r?.error != 'invalid_path', sprintf('%s: /tmp/wwand/x.mbn passes the path check for a login', op));
+	r = 'unset';
+	inst.ops[op]('m0', {}, a('/root/x.mbn'), (e) => r = e);
+	ok(r?.error != 'invalid_path', sprintf('%s: any absolute path from root (no session)', op));
+}
+
 // a modem reset under the kept clients: the first answer is `cancelled`,
 // the plugin opens new clients once and asks again
 answers.GET_ALL_CALL_INFO = null;

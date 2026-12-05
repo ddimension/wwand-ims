@@ -435,6 +435,17 @@ const CALL_DIR   = [ 'unknown', 'mo', 'mt' ];
 const CALL_MODE  = [ 'unknown', 'cdma', 'gsm', 'umts', 'lte', 'tdscdma', 'undetermined', 'wlan' ];
 const CALL_TYPE  = { voice: 0, voice_ip: 2 };	// QmiVoiceCallType
 
+// The file an MBN op reads or writes, as root. From root (wwandctl, ubus
+// without a session) any absolute path; from a LuCI login (ctx.session,
+// wwand plugins.uc) only below /tmp/wwand/, no `..`: mbn_load reads any file
+// into the modem's config store and mbn_read writes one out, so together
+// they copied any root file to any path for whoever could call the op.
+const LOGIN_DIR = '/tmp/wwand/';
+let path_ok = (p, ctx) => type(p) == 'string' && substr(p, 0, 1) == '/' && index(p, '/../') < 0 &&
+	substr(p, -3) != '/..' && (!ctx?.session || (substr(p, 0, length(LOGIN_DIR)) == LOGIN_DIR &&
+	length(p) > length(LOGIN_DIR)));
+let path_rule = (ctx) => ctx?.session ? 'a file below ' + LOGIN_DIR : 'an absolute path';
+
 // a call id from ubus args, 1 when none is given: an integer 1..255 (the
 // u8 the voice service numbers its calls with), else null. Checked before
 // any request: a string or NaN reached the encoder, which throws on it.
@@ -1097,11 +1108,11 @@ function create(deps)
 			// Config, as qmicli --pdc-load-config). It is then listed by
 			// modem_carrier_config "list" under its SHA-1 and selected with
 			// "set" + mbn_activate. args: { path }
-			mbn_load: (ref, ext, args, cb) => {
+			mbn_load: (ref, ext, args, cb, ctx) => {
 				let path = args?.path;
 
-				if (type(path) != 'string' || substr(path, 0, 1) != '/')
-					return cb({ error: 'invalid_path' });
+				if (!path_ok(path, ctx))
+					return cb({ error: 'invalid_path', detail: path_rule(ctx) });
 
 				let data = fs.readfile(path);
 
@@ -1150,13 +1161,13 @@ function create(deps)
 			// Read a stored carrier config back into a file (PDC Get Config,
 			// frame by frame). args: { id (hex), path }. The file's SHA-1 is
 			// then the id again: that is the check.
-			mbn_read: (ref, ext, args, cb) => {
+			mbn_read: (ref, ext, args, cb, ctx) => {
 				let id = args?.id, path = args?.path;
 
 				if (type(id) != 'string' || !match(id, /^([0-9a-fA-F][0-9a-fA-F])+$/))
 					return cb({ error: 'invalid_id' });
-				if (type(path) != 'string' || substr(path, 0, 1) != '/')
-					return cb({ error: 'invalid_path' });
+				if (!path_ok(path, ctx))
+					return cb({ error: 'invalid_path', detail: path_rule(ctx) });
 				pdc_open(ref, (err, p) => {
 					if (err)
 						return cb(err);

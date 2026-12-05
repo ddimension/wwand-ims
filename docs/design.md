@@ -647,6 +647,14 @@ prove, and what it cannot:
   LAN is trusted. sipd has no TLS; a phone on a shared WLAN shows its calls
   to every client there.
 - TCP: at most 32 connections, 64 kB of an unfinished message each.
+- LuCI roles: `luci-app-wwand-ims` is the status page only (sipd's ubus
+  `status`/`calls`); `luci-app-wwand-ims-config` is the settings page and
+  reads `/etc/config/wwand_ims`, extension passwords included — rpcd grants
+  a whole config, not options, so whoever may see the settings sees them.
+  The status page finds its lines over ubus (`wwand-ims.<modem>`), not in
+  that file. The ims plugin's `mbn_load`/`mbn_read` take a path below
+  `/tmp/wwand/` only from a LuCI login (wwand checks the login's
+  `wwand-plugin` scope before any plugin op).
 
 ## 6. Test device
 

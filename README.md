@@ -55,6 +55,8 @@ calls (ViLTE, `ims_modem option video`, waiting for the QCI 2 bearer).
 `qop=auth` (replays and a digest for another URI are refused), requests
 inside a call are taken only from the phone's address. Keep the phone on a
 segment you trust — a shared WLAN shows its calls to every client there.
+LuCI has two roles: `luci-app-wwand-ims` (status) and
+`luci-app-wwand-ims-config` (settings, SIP passwords included).
 `docs/design.md` section 5.14.
 
 ## The idea in one paragraph

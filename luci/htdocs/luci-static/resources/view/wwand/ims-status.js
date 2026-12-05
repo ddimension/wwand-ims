@@ -3,7 +3,6 @@
 'require rpc';
 'require poll';
 'require dom';
-'require uci';
 'require wwand.imsfmt as fmt';
 
 /* VoLTE status (wwand-ims): sipd's own view, per IMS line (one sipd per
@@ -21,13 +20,22 @@ function lineCall(obj, method) {
 	return L.resolveDefault(rpcs[k](), null);
 }
 
-/* the lines: the ims_modem sections, each with its modem's object */
+/* The lines: the ubus objects the running sipds publish, wwand-ims.<modem>
+   each (the first line answers on wwand-ims too, an older sipd on that
+   only). Asked of ubus rather than read from /etc/config/wwand_ims: that
+   file holds the extensions' SIP passwords, and this page's read role must
+   not need it (the config page has a role of its own,
+   luci-app-wwand-ims-config). A line whose sipd does not run is not
+   listed; with none listed the page says sipd does not run. */
 function lines() {
-	var out = uci.sections('wwand_ims', 'ims_modem').map(function(s, i) {
-		return { name: s['.name'], modem: s.modem, index: i,
-		         obj: (s.modem || s.card) ? 'wwand-ims.' + (s.modem || s['.name']) : 'wwand-ims' };
+	return L.resolveDefault(rpc.list(), []).then(function(objs) {
+		var per = (Array.isArray(objs) ? objs : []).filter(function(o) {
+			return /^wwand-ims\.[^.]+$/.test(o);
+		}).sort();
+		return (per.length ? per : [ 'wwand-ims' ]).map(function(o, i) {
+			return { index: i, obj: o };
+		});
 	});
-	return out.length ? out : [ { name: null, modem: null, index: 0, obj: 'wwand-ims' } ];
 }
 
 /* [ label, text ] rows as a two-column table. Values as arrays: they come
@@ -66,8 +74,8 @@ function empty(text) {
 
 return view.extend({
 	load: function() {
-		return uci.load('wwand_ims').then(function() {
-			return Promise.all(lines().map(function(l) {
+		return lines().then(function(ls) {
+			return Promise.all(ls.map(function(l) {
 				return Promise.all([ lineCall(l.obj, 'status'), lineCall(l.obj, 'calls') ]).then(function(r) {
 					/* the first line answers on wwand-ims as well (older sipd) */
 					if (!r[0] && l.index == 0 && l.obj != 'wwand-ims')
@@ -83,7 +91,7 @@ return view.extend({
 		var many = data.length > 1;
 
 		return E('div', {}, data.map(L.bind(function(d) {
-			var title = many ? _('Line %s (%s)').format(d.line.name, d.line.modem || '?') : null;
+			var title = many ? _('Line %s (%s)').format((d.st && d.st.line) || d.line.obj, (d.st && d.st.modem) || '?') : null;
 			var body = this.renderLine(d.st, d.calls);
 			return title ? E('div', { 'class': 'cbi-section' }, [ E('h2', {}, [ title ]), body ]) : body;
 		}, this)));
