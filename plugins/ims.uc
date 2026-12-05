@@ -435,6 +435,18 @@ const CALL_DIR   = [ 'unknown', 'mo', 'mt' ];
 const CALL_MODE  = [ 'unknown', 'cdma', 'gsm', 'umts', 'lte', 'tdscdma', 'undetermined', 'wlan' ];
 const CALL_TYPE  = { voice: 0, voice_ip: 2 };	// QmiVoiceCallType
 
+// a call id from ubus args, 1 when none is given: an integer 1..255 (the
+// u8 the voice service numbers its calls with), else null. Checked before
+// any request: a string or NaN reached the encoder, which throws on it.
+let call_id = (args) => {
+	let v = args?.id ?? 1;
+
+	if (type(v) == 'string' && match(v, /^[0-9]{1,3}$/))
+		v = +v;
+
+	return (type(v) == 'int' && v >= 1 && v <= 255) ? v : null;
+};
+
 // TLVs libqmi does not define, as hex, for the log: measured, not decoded
 function raw_of(d)
 {
@@ -1022,10 +1034,17 @@ function create(deps)
 				});
 			},
 
-			answer: (ref, ext, args, cb) => use(ref, cb, (s, done) =>
-				s.voice.request('ANSWER_CALL', { id: +(args?.id ?? 1) }, (e, d) =>
-					stale(e) ? done(null, null, true)
-					         : e ? done({ error: err_of(e) }) : done(null, { id: d?.id }))),
+			answer: (ref, ext, args, cb) => {
+				let id = call_id(args);
+
+				if (id == null)
+					return cb({ error: 'invalid_argument', detail: 'id: a call id 1..255' });
+
+				use(ref, cb, (s, done) =>
+					s.voice.request('ANSWER_CALL', { id: id }, (e, d) =>
+						stale(e) ? done(null, null, true)
+						         : e ? done({ error: err_of(e) }) : done(null, { id: d?.id })));
+			},
 
 			// Tell the call manager that VoLTE is allowed (SET_IMS_SERVICE_ENABLE
 			// _CONFIG, the message a RIL sends when the framework enables
@@ -1038,28 +1057,41 @@ function create(deps)
 			// research/op8t-20261113, section 6); whether a module calls over
 			// WLAN at all is a property of its firmware.
 			//   args: { volte, wifi, reg, ut, sms, ussd }   (0 or 1 each)
-			volte_enable: (ref, ext, args, cb) => use(ref, cb, (s, done) => {
+			volte_enable: (ref, ext, args, cb) => {
 				let req = { volte: args?.volte ?? 1 };
 				let names = { wifi: 'wifi', reg: 'ims_service', ut: 'ut', sms: 'sms', ussd: 'ussd' };
+
+				// 0 or 1, as the help says: anything else is the caller's
+				// mistake, not a value to send (a u8 the encoder refuses)
+				if (req.volte !== 0 && req.volte !== 1 && req.volte !== true && req.volte !== false)
+					return cb({ error: 'invalid_argument', detail: 'volte: 0 or 1' });
+				req.volte = req.volte ? 1 : 0;
 
 				for (let a, f in names)
 					if (args?.[a] != null)
 						req[f] = args[a] ? 1 : 0;
 
-				s.ims.request('SET_SERVICE_ENABLE', req, (e, d) => {
+				use(ref, cb, (s, done) => s.ims.request('SET_SERVICE_ENABLE', req, (e, d) => {
 					if (stale(e))
 						return done(null, null, true);
 					if (e)
 						return done({ error: err_of(e), raw: raw_of(d) });
 					log('info', sprintf('ims %s: service enable %J', ref, req));
 					done(null, req);
-				});
-			}),
+				}));
+			},
 
-			hangup: (ref, ext, args, cb) => use(ref, cb, (s, done) =>
-				s.voice.request('END_CALL', { id: +(args?.id ?? 1) }, (e, d) =>
-					stale(e) ? done(null, null, true)
-					         : e ? done({ error: err_of(e) }) : done(null, { id: d?.id }))),
+			hangup: (ref, ext, args, cb) => {
+				let id = call_id(args);
+
+				if (id == null)
+					return cb({ error: 'invalid_argument', detail: 'id: a call id 1..255' });
+
+				use(ref, cb, (s, done) =>
+					s.voice.request('END_CALL', { id: id }, (e, d) =>
+						stale(e) ? done(null, null, true)
+						         : e ? done({ error: err_of(e) }) : done(null, { id: d?.id })));
+			},
 
 			// Load a carrier MBN file into the modem's config store (PDC Load
 			// Config, as qmicli --pdc-load-config). It is then listed by

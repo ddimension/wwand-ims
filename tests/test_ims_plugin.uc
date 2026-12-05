@@ -238,6 +238,26 @@ let bad = null;
 inst.ops.dial('m0', {}, { number: '12;ATH' }, (e) => bad = e);
 eq(bad, { error: 'invalid_number' }, 'dial: a number with other characters is refused');
 
+// what the voice and IMS messages cannot carry is refused before a request:
+// a string or NaN call id reached the u8 encoder, which throws, and a throw
+// there ended wwand's event loop
+for (let op in [ 'answer', 'hangup' ]) {
+	let r = null;
+	inst.ops[op]('m0', {}, { id: 'x' }, (e) => r = e);
+	eq(r?.error, 'invalid_argument', sprintf('%s: id "x" refused', op));
+	r = null;
+	inst.ops[op]('m0', {}, { id: 300 }, (e) => r = e);
+	eq(r?.error, 'invalid_argument', sprintf('%s: id 300 refused', op));
+}
+{
+	let r = null;
+	inst_v.ops.volte_enable('m2', {}, { volte: 'on' }, (e) => r = e);
+	eq(r?.error, 'invalid_argument', 'volte_enable: volte "on" refused (0 or 1)');
+	vreq = null;
+	inst_v.ops.volte_enable('m2', {}, { volte: 0 }, (e) => null);
+	eq(vreq, { volte: 0 }, 'volte_enable: volte 0 goes out');
+}
+
 // a modem reset under the kept clients: the first answer is `cancelled`,
 // the plugin opens new clients once and asks again
 answers.GET_ALL_CALL_INFO = null;
