@@ -859,6 +859,12 @@ export function create(o)
 		tick();
 	};
 
+	// Declared BEFORE new_call, whose admit closure names it: ucode binds a
+	// name when it compiles the closure, so a `let` further down is not in
+	// scope there, and the admit check of an incoming INVITE becomes a
+	// ReferenceError ("access to undeclared variable") that ends sipd.
+	let caller_of = (msg) => SIP_user(msg, 'p-asserted-identity') ?? SIP_user(msg, 'from');
+
 	let new_call = (rtp_port, video_port) => {
 		let r = cur;
 		let c = CALL.create({
@@ -889,11 +895,6 @@ export function create(o)
 	// a finished call stays known for 64*T1 (64 s without a profile), so the network's late CANCEL,
 	// BYE or retransmission still finds it
 	let forget = (c) => uloop.timer(prof.t1 ? 64 * prof.t1 : 64000, () => delete calls[c.call_id]);
-
-	let caller_of = (msg) => {
-		let pai = SIP_user(msg, 'p-asserted-identity') ?? SIP_user(msg, 'from');
-		return pai;
-	};
 
 	incoming = (r, inv) => {
 		if (r !== cur) {
