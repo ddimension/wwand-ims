@@ -91,6 +91,14 @@ if (!gw || !length(keys(users))) {
 	exit(1);
 }
 
+// The cycle collector is off unless started: the ucode CLI runs it only with
+// `-g <interval>` (main.c `vm->gc_interval`, default 0; ucode 2026.07.09), so
+// anything that refers to itself — a forward-declared self-calling closure,
+// a call object kept in its own callbacks — would never be freed in a process
+// that runs for weeks (evidence: ddimension/wwand#111). 0 = ucode's default
+// interval.
+gc('start', 0);
+
 uloop.init();
 let bus = ubus.connect();
 
