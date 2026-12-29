@@ -95,11 +95,20 @@ if (!gw || !length(keys(users))) {
 // `-g <interval>` (main.c `vm->gc_interval`, default 0; ucode 2026.07.09), so
 // anything that refers to itself — a forward-declared self-calling closure,
 // a call object kept in its own callbacks — would never be freed in a process
-// that runs for weeks (evidence: ddimension/wwand#111). 0 = ucode's default
-// interval.
-gc('start', 0);
-
+// that runs for weeks (evidence: ddimension/wwand#111). Collected from a
+// timer, not with gc('start'): the started collector runs between any two
+// instructions, and under ucode 2026.12.13 it killed the wwand daemon within
+// seconds to minutes, while gc() from a timer ran clean (HW-tested on the
+// Chateau, 2026-12-29).
 uloop.init();
+
+let gc_tick;
+gc_tick = () => {
+	gc();
+	uloop.timer(60000, gc_tick);
+};
+uloop.timer(60000, gc_tick);
+
 let bus = ubus.connect();
 
 if (!bus) {
