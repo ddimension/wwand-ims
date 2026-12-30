@@ -923,11 +923,18 @@ function create(deps)
 				let voice = name_of(SERVICE, s.services?.voice);
 				let calls = filter(s.calls ?? [], (c) => c.state != 'end');
 
+				// With our UE on this modem the modem's own IMS is meant to be
+				// off (`wwandctl ims fix` turns it off; two UEs on one
+				// subscription fight over the registration), so there
+				// not_registered is the healthy state and a registered modem
+				// IMS the thing to flag. Without a UE it is the other way round.
+				let healthy = ue ? (s.reg.status == 0) : (s.reg.status == 2);
 				push(rows, { label: 'IMS',
-				             text: sprintf('%s%s%s', reg,
+				             text: sprintf('%s%s%s%s', reg,
+				                           (ue && s.reg.status == 0) ? ' (modem IMS off, as the IMS UE needs)' : '',
 				                           voice ? ', voice ' + voice : '',
 				                           length(calls) ? sprintf(', %d call(s)', length(calls)) : ''),
-				             level: (s.reg.status == 2) ? 'ok' : 'warn' });
+				             level: healthy ? 'ok' : 'warn' });
 			}
 
 			// one row stays a bare object (what plugins_status and the old

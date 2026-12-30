@@ -156,6 +156,7 @@ eq(type(rows), 'array', 'UE present: status returns both rows as an array');
 eq(rows[0], { label: 'IMS UE', text: 'registered +4915550000001 via 2a01:8f0:400:955::5, 1 call(s)',
               level: 'ok' }, 'UE row: number, P-CSCF and active calls');
 eq(rows[1].label, 'IMS', 'the modem-IMS row is kept as the second row');
+eq(rows[1].level, 'warn', 'with the UE, a registered modem IMS is flagged (two UEs)');
 // a UE report for another modem does not show on this one
 inst.report_ue({ modem: 'mX', state: 'registered' });
 eq(length(inst.status('m0')), 2, 'a UE report for another modem is not mixed in');
@@ -181,6 +182,12 @@ inst.report_ue({ modem: 'm0', state: 'registered', impu: 'sip:+4915550000001@ims
 eq(inst.status('m0')[0].text, 'registered +4915550000001 over VoLTE via 2001:db8:ff::5', 'UE row: registered over VoLTE');
 inst.report_ue({ modem: 'm0', state: 'down', access: 'vowifi' });
 eq(inst.status('m0')[0].text, 'down (VoWiFi)', 'UE row: down, and over which way it tries');
+// the modem's own IMS off next to the UE is the intended state, not a warning
+inst.report_ue({ modem: 'm0', state: 'registered', access: 'volte' });
+handlers.REG_STATUS_IND({ status: 0 });
+eq(inst.status('m0')[1], { label: 'IMS', text: 'not_registered (modem IMS off, as the IMS UE needs), voice unavailable',
+                           level: 'ok' }, 'with the UE, the modem IMS off is ok');
+handlers.REG_STATUS_IND({ status: 2 });
 
 // SMS over IMS: the plugin takes wwand's modem_sms_send while the UE has smsip on and is registered
 let sms_r = null, sms_e = null;
