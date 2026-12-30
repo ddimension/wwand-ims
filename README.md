@@ -29,6 +29,13 @@ Vodafone DE registered;
 one number on two SIMs (MultiSIM) rings both devices; SMS over IP into the
 modem's store; a LuCI app (`luci-app-wwand-ims`).
 
+An Asterisk host can also be the IMS UE itself, over VoWiFi from its own
+internet connection: [ddimension/asterisk-ims](https://github.com/ddimension/asterisk-ims)
+(Debian packages). The router then needs no wwand-ims, only
+[`wwand-simauth`](https://github.com/ddimension/wwand-simauth), which lends
+the card's identity and AKA. Which one fits where:
+[docs/plugin-wwand-ims.md](https://github.com/ddimension/wwand/blob/main/docs/plugin-wwand-ims.md#asterisk-as-its-own-ims-ue-asterisk-ims-vowifi).
+
 The alternative **modem-IMS backend** (`plugins/ims.uc`, backend `qmi`) drives
 the module's own IMS over QMI; it is why the plugin exists, but on the RG650E
 the module refuses every outgoing call internally — hence the router-UE
